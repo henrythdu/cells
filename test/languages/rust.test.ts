@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { SourceFile } from '../../src/imports.js';
-import { fileToModule, resolveImportPath, rustImporter } from '../../src/languages/rust.js';
+import { fileToModule, keyPrefixes, resolveImportPath, rustImporter } from '../../src/languages/rust.js';
 
 describe('fileToModule', () => {
   it('derives Rust module paths from file paths', () => {
@@ -488,7 +488,7 @@ describe('rust keyword-module imports (super/self/crate as node types)', () => {
   });
 });
 
-describe('rust bare-first-segment resolution (module-relative walk-up)', () => {
+describe('rust bare-first-segment resolution (current module only)', () => {
   it('pub use in a NESTED module re-exports locally — imports through it keep their edge (was silently dropped)', async () => {
     const files: SourceFile[] = [
       { path: 'src/lib.rs', content: 'pub mod app;\npub mod reading;\n' },
@@ -506,21 +506,18 @@ describe('rust bare-first-segment resolution (module-relative walk-up)', () => {
     expect(edges).toContainEqual({ fromFile: 'src/reading/mod.rs', toFile: 'src/reading/tokenization.rs', import: 'tokenization::tokenize_text' }); // There are no symbols, because the bare-first-segment path computes no absolute path. This is the honest gap.
   });
 
-  it('a bare use tokenization::foo in a nested file resolves module-relative (not null, not the crate root)', async () => {
+  it('a bare use of a SIBLING module does not walk up (Rust 2018 resolves only in the current module)', async () => {
     const files: SourceFile[] = [
       { path: 'src/lib.rs', content: 'pub mod reading;\n' },
       { path: 'src/reading/mod.rs', content: 'pub mod tokenization;\n' },
       { path: 'src/reading/tokenization.rs', content: 'pub fn tokenize_text() {}\n' },
-      { path: 'src/reading/ovp.rs', content: 'use tokenization::tokenize_text;\npub fn anchor() { tokenize_text() }\n' },
+      { path: 'src/reading/ovp.rs', content: 'use tokenization::tokenize_text;\n' },
     ];
 
     const { edges } = await rustImporter.extract({ codeDirs: ['src'], files });
-    // The Rust 2018 rule: a bare first segment walks up from `crate::reading` to `crate::reading::tokenization`.
-    expect(edges).toContainEqual({ fromFile: 'src/reading/ovp.rs', toFile: 'src/reading/tokenization.rs', import: 'tokenization::tokenize_text' });
-    // There is never a false edge to the crate root.
-    expect(edges.some((e) => e.toFile === 'src/lib.rs' && e.fromFile === 'src/reading/ovp.rs')).toBe(false);
+    // `tokenization` is a sibling, not in scope of `crate::reading::ovp` (that needs `super::`), so it reads as external.
+    expect(edges.filter((e) => e.fromFile === 'src/reading/ovp.rs')).toEqual([]);
   });
-
   it('a pub use of an external crate in a NESTED module stays external', async () => {
     const files: SourceFile[] = [
       { path: 'src/lib.rs', content: 'pub mod ui;\n' },
@@ -532,5 +529,91 @@ describe('rust bare-first-segment resolution (module-relative walk-up)', () => {
     // An import that routes through an external re-export gives no edge, and it is NOT flagged as broken local.
     expect(edges.filter((e) => e.import.includes('owo_colors'))).toEqual([]);
     expect(unresolved.filter((u) => u.import.includes('owo_colors'))).toEqual([]);
+  });
+});
+
+/** Write a crate fixture to a temp dir, run the rust importer on it, and clean up. */
+async function extractOnDisk(tree: Record<string, string>): Promise<{ edges: { fromFile: string; toFile: string }[]; unresolved: { fromFile: string; import: string }[] }> {
+  const repo = mkdtempSync(join(tmpdir(), 'cells-rs-'));
+  try {
+    for (const [p, c] of Object.entries(tree)) {
+      mkdirSync(join(repo, p, '..'), { recursive: true });
+      writeFileSync(join(repo, p), c);
+    }
+    const files = Object.keys(tree)
+      .filter((p) => p.endsWith('.rs'))
+      .map((p) => ({ path: p, content: readFileSync(join(repo, p), 'utf8') }));
+    return await rustImporter.extract({ codeDirs: ['.'], files, baseDir: repo });
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+describe('rust editions: a bare first segment', () => {
+  const tree = (manifest: string) => ({
+    'Cargo.toml': manifest,
+    'src/lib.rs': 'pub mod log;\npub mod server;\n',
+    'src/log.rs': 'pub fn l() {}\n',
+    'src/server/mod.rs': 'pub mod handler;\n',
+    'src/server/handler.rs': 'use log::info;\n',
+  });
+
+  it('2021: `use log::info` in a nested module is the external crate, not the local `crate::log`', async () => {
+    const { edges } = await extractOnDisk(tree('[package]\nname = "app"\nedition = "2021"\n'));
+    expect(edges.filter((e) => e.fromFile === 'src/server/handler.rs')).toEqual([]);
+  });
+
+  it('2015 (no edition key): a bare path is relative to the crate root, so it reaches `crate::log`', async () => {
+    const { edges } = await extractOnDisk(tree('[package]\nname = "app"\n'));
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'src/server/handler.rs', toFile: 'src/log.rs' }));
+  });
+});
+
+describe("rust: a crate's own bins, tests, and examples use the library by name", () => {
+  it('the `cargo new` layout: main.rs, src/bin, and tests/ edge to lib.rs', async () => {
+    const { edges, unresolved } = await extractOnDisk({
+      'Cargo.toml': '[package]\nname = "my-crate"\nedition = "2021"\n',
+      'src/lib.rs': 'pub mod server;\npub struct Thing;\n',
+      'src/server.rs': 'pub fn h() {}\n',
+      'src/main.rs': 'use my_crate::Thing;\nfn main() {}\n',
+      'src/bin/tool.rs': 'use my_crate::server::h;\nfn main() {}\n',
+      'tests/it.rs': 'use my_crate::Thing;\n',
+    });
+    expect(unresolved).toEqual([]);
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'src/main.rs', toFile: 'src/lib.rs' }));
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'src/bin/tool.rs', toFile: 'src/server.rs' }));
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'tests/it.rs', toFile: 'src/lib.rs' }));
+  });
+
+  it('a `[lib] name` overrides the package name in use paths', async () => {
+    const { edges } = await extractOnDisk({
+      'Cargo.toml': '[package]\nname = "foo-cli"\nedition = "2021"\n\n[lib]\nname = "foo"\n',
+      'src/lib.rs': 'pub struct Thing;\n',
+      'src/main.rs': 'use foo::Thing;\nfn main() {}\n',
+    });
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'src/main.rs', toFile: 'src/lib.rs' }));
+  });
+
+  it('a workspace whose root is also a crate: a member uses the root library by name', async () => {
+    const { edges, unresolved } = await extractOnDisk({
+      'Cargo.toml': '[package]\nname = "root"\nedition = "2021"\n\n[workspace]\nmembers = ["crates/a"]\n',
+      'src/lib.rs': 'pub struct Core;\n',
+      'crates/a/Cargo.toml': '[package]\nname = "a"\nedition = "2021"\n',
+      'crates/a/src/lib.rs': 'use root::Core;\n',
+    });
+    expect(unresolved).toEqual([]);
+    expect(edges).toContainEqual(expect.objectContaining({ fromFile: 'crates/a/src/lib.rs', toFile: 'src/lib.rs' }));
+  });
+});
+
+describe('keyPrefixes (the bare-segment probe index)', () => {
+  it('grows in place as the module map grows — no rebuild, so analyze stays linear', () => {
+    const m = new Map([['crate::a::b', 'src/a/b.rs']]);
+    const first = keyPrefixes(m);
+    expect([...first].sort()).toEqual(['crate', 'crate::a']);
+    m.set('crate::x::tests', 'src/x.rs'); // An inline `mod tests {}` adds a key mid-analyze.
+    const second = keyPrefixes(m);
+    expect(second).toBe(first); // The same Set, extended: a rebuild per growth was quadratic.
+    expect(second.has('crate::x')).toBe(true);
   });
 });

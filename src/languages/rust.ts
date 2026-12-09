@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import type { Node } from 'web-tree-sitter';
 import type { ImportEdge, UnresolvedImport } from '../imports.js';
 import { createTreeSitterImporter, type Reexport, type ResolveCtx } from './tree-sitter.js';
@@ -85,26 +86,47 @@ function crateRootOf(path: string, baseDir = '.'): string | null {
   return findCrateRoot(path, baseDir);
 }
 
-/** Return the Rust-visible name of the crate from `[package] name` in its `Cargo.toml`. A use
- *  path addresses a crate by this name, with hyphens changed to underscores (`headroom-core`
- *  becomes `headroom_core`), and the name need not match the directory. A virtual workspace
- *  manifest has no `[package]` section, so the function returns null. The factory uses the
- *  name to alias the workspace module keys, so that `use sibling_crate::...` resolves.
- *
- *  LIMITATION: a workspace-inherited name (`name.workspace = true`) resolves to null, so a
- *  cross-crate import of such a crate stays silently external. This is a documented
- *  limitation and not a false positive. Package names are almost always literal in practice,
- *  so revisit this if a real repository hits it. */
-function crateNameOf(crateRoot: string, baseDir = '.'): string | null {
-  let content: string;
+/** Parse the `Cargo.toml` of a crate root, or return null when it is missing or malformed. */
+function readManifest(crateRoot: string, baseDir: string): { package?: { name?: unknown; edition?: unknown }; lib?: { name?: unknown } } | null {
   try {
-    content = readFileSync(join(baseDir, crateRoot, 'Cargo.toml'), 'utf8');
+    return parseToml(readFileSync(join(baseDir, crateRoot, 'Cargo.toml'), 'utf8')) as ReturnType<typeof readManifest>;
   } catch {
     return null;
   }
-  const section = content.match(/^\[package\][^[]*/m);
-  const name = section?.[0].match(/^\s*name\s*=\s*["']([^"']+)["']/m); // The TOML string can use double or single quotes.
-  return name ? name[1].replace(/-/g, '_') : null;
+}
+
+/** Return the Rust-visible name of the library crate: `[lib] name` when set, else
+ *  `[package] name`. A use path addresses a crate by this name, with hyphens changed to
+ *  underscores (`headroom-core` becomes `headroom_core`), and the name need not match the
+ *  directory. A virtual workspace manifest has no `[package]` section, so the function returns
+ *  null. The factory uses the name to alias the module keys, so that `use sibling_crate::...`
+ *  and a bin's or test's `use own_crate::...` resolve.
+ *
+ *  LIMITATION: a workspace-inherited name (`name.workspace = true`) resolves to null, so a
+ *  cross-crate import of such a crate stays silently external. Package names are almost
+ *  always literal in practice, so revisit this if a real repository hits it. */
+function crateNameOf(crateRoot: string, baseDir = '.'): string | null {
+  const m = readManifest(crateRoot, baseDir);
+  const name = typeof m?.lib?.name === 'string' ? m.lib.name : m?.package?.name;
+  return typeof name === 'string' ? name.replace(/-/g, '_') : null;
+}
+
+/** Whether the crate of a file uses edition 2015 paths: a bare `use a::b` is relative to the
+ *  crate root, where 2018 and later resolve it in the current module. Cargo defaults a
+ *  manifest with no `edition` key to 2015. No manifest at all (the legacy scan-root crate)
+ *  counts as modern. Memoized per crate root in the extract's scratch map. */
+function isEdition2015(sourcePath: string, ctx: ResolveCtx): boolean {
+  const baseDir = ctx.baseDir ?? '.';
+  const root = crateRootOf(sourcePath, baseDir);
+  if (root === null) return false;
+  const key = `rust-ed2015\u0000${baseDir}\u0000${root}`;
+  const hit = ctx.memo.get(key);
+  if (hit !== undefined) return hit;
+  const m = readManifest(root, baseDir);
+  const ed = m?.package?.edition;
+  const v = m?.package !== undefined && (ed === undefined || ed === '2015');
+  ctx.memo.set(key, v);
+  return v;
 }
 
 /** Map a `src/...` path to `crate::...` by the module rules of Rust. The function is pure. */
@@ -304,26 +326,39 @@ function resolveSuper(imp: string, importerModule: string): string | null {
   return rest ? `${base.join('::')}::${rest}` : base.join('::');
 }
 
-/** Resolve a bare first segment, as in `use tokenization::foo` inside `crate::reading`. Rust
- *  resolves it relative to the module, walking up the module chain of the importer
- *  (`crate::reading::tokenization`, then `crate::tokenization`, then the root). The function
- *  returns the absolute path of the first ancestor under which the first segment names a real
- *  module, or null. The probe must test that `ancestor::firstSeg` is a real module key, and it
- *  must not use the prefix fallback of `look`, which would match the ancestor itself and give
- *  a false self-import. The first segment of an external crate is never a module under any
- *  ancestor, so it gives null. `resolveImportPath` and `collectReexports` share this function,
- *  because the two must agree, and a fix on one side alone breaks the other path without an
- *  error. */
-function resolveBareFirstSegment(effective: string, imp: string, moduleToFile: Map<string, string>): string | null {
-  const firstSeg = imp.split('::')[0];
-  const effSegs = effective.split('::');
-  for (let i = effSegs.length; i >= 1; i--) {
-    const probe = `${effSegs.slice(0, i).join('::')}::${firstSeg}`;
-    if (moduleToFile.has(probe) || [...moduleToFile.keys()].some((k) => k.startsWith(`${probe}::`))) {
-      return `${effSegs.slice(0, i).join('::')}::${imp}`;
-    }
+/** Every proper `::` prefix of every module key, so "is `p` a module or a parent of one" is one
+ *  Set lookup. The map grows during the analyze pass (every inline `mod tests {}` adds a key),
+ *  and keys are only ever added, in insertion order, so a growth adds the new keys' prefixes
+ *  instead of rebuilding the set. */
+const prefixCache = new WeakMap<Map<string, string>, { size: number; set: Set<string> }>();
+export function keyPrefixes(moduleToFile: Map<string, string>): Set<string> {
+  let entry = prefixCache.get(moduleToFile);
+  if (!entry) {
+    entry = { size: 0, set: new Set() };
+    prefixCache.set(moduleToFile, entry);
   }
-  return null;
+  if (entry.size === moduleToFile.size) return entry.set;
+  let n = 0;
+  for (const k of moduleToFile.keys()) {
+    if (n++ < entry.size) continue;
+    for (let i = k.indexOf('::'); i !== -1; i = k.indexOf('::', i + 2)) entry.set.add(k.slice(0, i));
+  }
+  entry.size = moduleToFile.size;
+  return entry.set;
+}
+
+/** Resolve a bare first segment, as in `use tokenization::foo`. Rust 2018 and later resolve it
+ *  in the CURRENT module only (`effective::tokenization`); an unknown name is an external
+ *  crate. Edition 2015 resolves it from the crate root instead. Neither edition walks the
+ *  levels in between: a walk-up drew false edges from `use log::info` (the external crate) to
+ *  a local `crate::log`. The function returns the absolute path when the probe names a real
+ *  module key, or null. It must not use the prefix fallback of `look`, which would match the
+ *  module itself and give a false self-import. `resolveImportPath` and `collectReexports`
+ *  share this function, because the two must agree. */
+function resolveBareFirstSegment(effective: string, imp: string, moduleToFile: Map<string, string>, edition2015 = false): string | null {
+  const scope = edition2015 ? (crateRootOfModule(effective, moduleToFile) ?? effective.split('::')[0]) : effective;
+  const probe = `${scope}::${imp.split('::')[0]}`;
+  return moduleToFile.has(probe) || keyPrefixes(moduleToFile).has(probe) ? `${scope}::${imp}` : null;
 }
 
 /** Resolve a Rust use path to a source file through the module-to-file map.
@@ -338,7 +373,14 @@ function resolveBareFirstSegment(effective: string, imp: string, moduleToFile: M
  *  The `reexports` argument is the map of pub-use aliases (module to alias to absolute target),
  *  and the function follows the chains, so `pub use service::osv;` and
  *  `use crate::osv::Filter` both resolve. The function is pure. */
-export function resolveImportPath(imp: string, importerModule: string, moduleToFile: Map<string, string>, crateNames: ReadonlySet<string> = new Set(), reexports: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map()): string | null {
+export function resolveImportPath(
+  imp: string,
+  importerModule: string,
+  moduleToFile: Map<string, string>,
+  crateNames: ReadonlySet<string> = new Set(),
+  reexports: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map(),
+  edition2015 = false,
+): string | null {
   // The crate root of the importer, which is the first segment of the namespace: `crate` or
   // the root path. A two-segment `crate::Item` resolves to it legitimately, because the item
   // lives in the root `lib.rs`. A path of 3 or more segments with a break in the middle
@@ -358,13 +400,12 @@ export function resolveImportPath(imp: string, importerModule: string, moduleToF
     return null;
   };
   let abs: string | null = absoluteModulePath(imp, importerModule, crateNames, moduleToFile);
-  // A bare first segment: Rust resolves `use foo::bar` to a crate-LOCAL module when foo is not
-  // an external crate, relative to the module, walking up the chain of the importer
-  // (`pub use service::osv` refers to `crate::service::osv`). No ancestor matches when the
+  // A bare first segment: Rust resolves `use foo::bar` to a crate-LOCAL module when foo names
+  // one in the current module (2018+) or the crate root (2015). No module matches when the
   // crate is external (std::..., owo_colors) or the local import is broken, so the result is
   // null. A fallback to the crate root here would draw a false edge to the root file for an
   // external path of two segments.
-  if (abs === null) abs = resolveBareFirstSegment(importerModule, imp, moduleToFile);
+  if (abs === null) abs = resolveBareFirstSegment(importerModule, imp, moduleToFile, edition2015);
   if (abs === null) return null;
   // A direct hit wins, and the code rewrites a re-export only on a miss. Otherwise an item
   // alias, such as a function named `metadata`, would hijack a genuine module reference such
@@ -475,6 +516,7 @@ function collectReexports(uses: UseDesc[], sourcePath: string, importerModule: s
   // repetition per use would walk again.
   const root = crateRootOf(sourcePath, ctx.baseDir ?? '.');
   const name = root && root !== '.' ? ctx.crateNameByRoot?.get(root) : undefined;
+  const ed2015 = isEdition2015(sourcePath, ctx);
   const push = (module: string, target: string, external: boolean, alias: string): void => {
     out.push({ module, alias, target, external });
   };
@@ -487,11 +529,11 @@ function collectReexports(uses: UseDesc[], sourcePath: string, importerModule: s
     if (target === null) {
       // A bare first segment, which is either a crate-LOCAL module (`pub use service::osv;` or
       // `pub use tokenization::tokenize_text;`) or an external crate (`pub use owo_colors;`).
-      // Rust 2018 resolves it relative to the module, up the chain of effective modules. A
-      // probe of the crate root only misclassified a nested re-export as EXTERNAL, and every
+      // Rust 2018 resolves it in the current (effective) module. A probe of the crate root
+      // only misclassified a nested re-export as EXTERNAL, and every
       // import that routed through it was silently dropped: no edge and no unresolved import.
       // This was a real failure mode in a workspace.
-      const resolved = resolveBareFirstSegment(effective, imp, ctx.moduleToFile);
+      const resolved = resolveBareFirstSegment(effective, imp, ctx.moduleToFile, ed2015);
       local = resolved !== null;
       real = resolved ?? '';
     } else {
@@ -549,6 +591,7 @@ export const rustImporter = createTreeSitterImporter<UseDesc[]>({
   resolveEdges: (uses, sourcePath, importerModule, ctx) => {
     const edges: ImportEdge[] = [];
     const unresolved: UnresolvedImport[] = [];
+    const ed2015 = isEdition2015(sourcePath, ctx);
     for (const { imp, modChain } of uses) {
       // An inline mod block deepens the module of the importer, and the arithmetic of `super`
       // and `self` must count it: `mod tests { use super::super::ir::X }` is two levels above
@@ -561,7 +604,7 @@ export const rustImporter = createTreeSitterImporter<UseDesc[]>({
       // would otherwise draw a false edge to the re-exporting module
       // (`uv_warnings::owo_colors::OwoColorize` would edge to `warnings.rs`).
       if (abs && isExternalReexport(abs, ctx.externalReexports)) continue;
-      const toFile = resolveImportPath(imp, effective, ctx.moduleToFile, ctx.crateNames, ctx.reexports);
+      const toFile = resolveImportPath(imp, effective, ctx.moduleToFile, ctx.crateNames, ctx.reexports, ed2015);
       if (toFile && toFile !== sourcePath) {
         // The symbol data for the off-membrane check. When the own module key of the use path
         // misses but a shorter prefix resolves (`use a::b::Item` gives `b.rs`), the tail is the
