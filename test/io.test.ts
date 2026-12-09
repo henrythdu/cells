@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -345,5 +345,52 @@ describe('malformed TOML attribution (CLI integration)', () => {
       expect(err.status).toBe(1);
       expect(err.stderr).toContain('a.cell.toml');
     }
+  });
+});
+
+describe('listCodeFiles: symlinks that leave the repo (A7)', () => {
+  let base: string;
+  afterEach(() => {
+    if (base) rmSync(base, { recursive: true, force: true });
+  });
+
+  /** A repo next to an `outside` dir, with a dir link, a file link (both outside) and an inside link. */
+  function setup(insideAlias = true): string {
+    base = mkdtempSync(join(tmpdir(), 'cells-escape-'));
+    const repo = join(base, 'repo');
+    mkdirSync(join(base, 'outside'), { recursive: true });
+    mkdirSync(join(repo, '.cells'), { recursive: true });
+    mkdirSync(join(repo, 'src', 'real'), { recursive: true });
+    writeFileSync(join(base, 'outside', 'shared.ts'), 'export const s = 1;\n');
+    writeFileSync(join(repo, 'src', 'real', 'a.ts'), 'export const a = 1;\n');
+    symlinkSync(join(base, 'outside'), join(repo, 'src', 'shared'));
+    symlinkSync(join(base, 'outside', 'shared.ts'), join(repo, 'src', 'one.ts'));
+    if (insideAlias) symlinkSync(join(repo, 'src', 'real'), join(repo, 'src', 'alias'));
+    writeFileSync(join(repo, '.cells', 'config.toml'), 'code-dirs = ["src"]\ncode-exts = [".ts"]\n');
+    return repo;
+  }
+
+  it('skips a dir link and a file link that leave the repo, and keeps a link inside it', () => {
+    const repo = setup();
+    const prev = process.cwd();
+    process.chdir(repo);
+    try {
+      const files = listCodeFiles();
+      expect(files.filter((f) => f.startsWith('src/shared/') || f === 'src/one.ts')).toEqual([]);
+      // The inside link and its target are one directory (the cycle guard keeps one path).
+      expect(files.filter((f) => f === 'src/alias/a.ts' || f === 'src/real/a.ts')).toHaveLength(1);
+    } finally {
+      process.chdir(prev);
+    }
+  });
+
+  it('health no longer crashes on an unowned outside link, and prints the note once', () => {
+    const repo = setup(false);
+    writeFileSync(join(repo, '.cells', 'a.cell.toml'), 'name = "a"\npurpose = "p"\nprovides = []\nrequires = []\n');
+    writeFileSync(join(repo, '.cells', 'ownership.toml'), '[a]\nfiles = ["src/real/a.ts"]\n');
+    const res = spawnSync('node', [join(__dirname, '..', 'dist', 'cli.js'), 'health'], { cwd: repo, encoding: 'utf8' });
+    expect(res.stderr).not.toContain('resolves outside the repo root');
+    expect(res.stderr.match(/skipped 2 path\(s\) behind symlinks that leave the repo/g)).toHaveLength(1);
+    expect(res.status).toBe(0);
   });
 });

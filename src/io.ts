@@ -145,6 +145,13 @@ export function loadContext(): CellsContext {
   return { declarations: loadDeclarations(), ownership: loadOwnership(), config: loadConfig() };
 }
 
+const outside = (real: string, root: string): boolean => real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep);
+
+/** The symlinks (link path → real target) that the walks refused because they leave the
+ *  repository. `listCodeFiles` reports them once per process. */
+const escapedLinks = new Map<string, string>();
+let escapeNoted = false;
+
 /**
  * The shared core of the directory walk: guarded readdir, a realpath cycle guard, and stat
  * for each entry.
@@ -156,10 +163,10 @@ export function loadContext(): CellsContext {
  * The census (`listFiles`) and the detection (`scan` and `root`) use this function, so there
  * is one guard surface and not three hand-written loops.
  */
-function walkDir(dir: string, visited: Set<string>, visit: (path: string, entry: string, isDir: boolean) => void, skip?: ReadonlySet<string>): void {
-  let entries: string[];
+function walkDir(dir: string, root: string, visited: Set<string>, visit: (path: string, entry: string, isDir: boolean) => void, skip?: ReadonlySet<string>): void {
+  let entries: Dirent[];
   try {
-    entries = readdirSync(dir);
+    entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return; // The directory is missing or unreadable, so it is not code. A crash would stop the census.
   }
@@ -171,7 +178,14 @@ function walkDir(dir: string, visited: Set<string>, visit: (path: string, entry:
   }
   if (visited.has(real)) return; // This is a symlink cycle. Stop.
   visited.add(real);
-  for (const entry of entries) {
+  // A symlink that leaves the repository: stop at the boundary instead of walking the outside
+  // tree (it could be `~` or `/usr`). `readFiles` could never read those files anyway.
+  if (outside(real, root)) {
+    escapedLinks.set(dir, real);
+    return;
+  }
+  for (const d of entries) {
+    const entry = d.name;
     if (skip?.has(entry)) continue;
     const path = join(dir, entry);
     let st: Stats;
@@ -179,6 +193,18 @@ function walkDir(dir: string, visited: Set<string>, visit: (path: string, entry:
       st = statSync(path);
     } catch {
       continue; // The entry is a dangling symlink or a vanished file, so it is not code.
+    }
+    if (d.isSymbolicLink() && !st.isDirectory()) {
+      let target: string;
+      try {
+        target = realpathSync(path);
+      } catch {
+        continue; // The target vanished after the stat call.
+      }
+      if (outside(target, root)) {
+        escapedLinks.set(path, target);
+        continue;
+      }
     }
     visit(path, entry, st.isDirectory());
   }
@@ -199,13 +225,14 @@ function walkDir(dir: string, visited: Set<string>, visit: (path: string, entry:
  * The `skip-dirs` configuration value REPLACES the default set. That is the way to unhide a
  * real internal or build package.
  */
-function listFiles(dir: string, exts: string[], skip: ReadonlySet<string>, visited = new Set<string>()): string[] {
+function listFiles(dir: string, root: string, exts: string[], skip: ReadonlySet<string>, visited = new Set<string>()): string[] {
   const out: string[] = [];
   walkDir(
     dir,
+    root,
     visited,
     (path, entry, isDir) => {
-      if (isDir) out.push(...listFiles(path, exts, skip, visited));
+      if (isDir) out.push(...listFiles(path, root, exts, skip, visited));
       else if (exts.some((e) => entry.toLowerCase().endsWith(e.toLowerCase()))) out.push(path); // The comparison is case-insensitive, because some toolchains write .TS or .Cpp. A case gap would miss real code.
     },
     skip,
@@ -231,7 +258,14 @@ export function listCodeFiles(baseDir = '.'): string[] {
   // string logic assume '/' separators (`ts-resolution`, `fileToModule` in python, the
   // dirname probes in rust). Node's fs accepts '/' on Windows, so one normalization here
   // makes the whole pipeline platform-independent.
-  const all = [...new Set(codeDirs.flatMap((dir) => listFiles(join(baseDir, dir), codeExts, skip).map((f) => relative(baseDir, f).replace(/\\/g, '/'))))];
+  const root = realpathSync(baseDir);
+  escapedLinks.clear(); // Only this walk's links, so the note is relative to this baseDir (a --diff HEAD tree differs).
+  const all = [...new Set(codeDirs.flatMap((dir) => listFiles(join(baseDir, dir), root, codeExts, skip).map((f) => relative(baseDir, f).replace(/\\/g, '/'))))];
+  if (escapedLinks.size > 0 && !escapeNoted) {
+    escapeNoted = true;
+    const [link, target] = escapedLinks.entries().next().value as [string, string];
+    process.stderr.write(`cells: skipped ${escapedLinks.size} path(s) behind symlinks that leave the repo (e.g. ${relative(baseDir, link).replace(/\\/g, '/')} → ${target})\n`);
+  }
   // Use a Set. Overlapping code-dirs (for example "." and "crates") must not list a file
   // twice, because ownership, plan, and size count each file. Detection filters at init, and
   // this check covers hand-edited configurations.
@@ -381,11 +415,12 @@ const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', 
  * with no configuration.
  */
 export function detectProject(root = '.'): { codeExts: string[]; codeDirs: string[] } {
+  const rootReal = realpathSync(root);
   const extCounts = new Map<string, number>();
   const dirHasCode = new Set<string>();
 
   const scan = (dir: string, topDir: string, visited: Set<string>): void => {
-    walkDir(dir, visited, (path, entry, isDir) => {
+    walkDir(dir, rootReal, visited, (path, entry, isDir) => {
       if (isDir) {
         if (SKIP_DIRS.has(entry)) return;
         scan(path, topDir, visited);
@@ -402,6 +437,7 @@ export function detectProject(root = '.'): { codeExts: string[]; codeDirs: strin
   const visited = new Set<string>(); // One cycle guard span across all top-level scans.
   walkDir(
     root,
+    rootReal,
     visited,
     (path, entry, isDir) => {
       if (isDir) {
