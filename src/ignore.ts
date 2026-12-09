@@ -22,30 +22,48 @@ export function parseIgnore(content: string): string[] {
 }
 
 /**
- * Test whether `path` matches the ignore patterns. The patterns use gitignore-style globs
- * and support `**`.
+ * Test whether `path` matches the ignore patterns, with gitignore semantics:
  *
- * A pattern without a slash matches at any depth, because `matchBase` is on. A trailing `/`
- * marks a directory. Such a pattern matches the whole tree below that directory, as in
- * gitignore.
+ * - A pattern is tested against the path AND every ancestor directory, so a pattern that
+ *   names a directory ignores the tree below it (`src/gen`, `gen`, `docs/*`).
+ * - A trailing `/` matches directories only.
+ * - A leading or middle `/` anchors the pattern to the root (`/build` is `build/...` and not
+ *   `a/build/...`). A pattern with no other `/` matches a name at any depth.
+ * - The patterns evaluate from top to bottom and the last match wins. A `!` prefix includes
+ *   again a path that an earlier pattern ignored.
  *
- * Patterns evaluate from top to bottom and the last match wins. A pattern with a `!`
- * prefix includes again a path that an earlier pattern ignored.
+ * Three exceptions to gitignore, kept for compatibility with existing ignore files:
  *
- * Limitation, the same as in gitignore: a file that is included again below an ignored
- * directory stays ignored. This code does not track parent directories.
+ * 1. A directory pattern with a middle `/` and no leading `/` (`migrations/versions/`)
+ *    matches at any depth.
+ * 2. A file can be included again (`!`) below an ignored directory.
+ * 3. A plain glob does not match a leading dot (`*.tmp` misses `.notes.tmp`). Only a `**`
+ *    pattern gets `dot: true`, so `dir/**` traverses hidden directories.
  *
- * `dot: true` applies only to `**` patterns. Therefore `dir/**` traverses hidden
- * directories. A plain glob keeps the gitignore rule that `*` does not match a leading
- * dot.
+ * Pure.
  */
 export function isIgnored(path: string, patterns: string[]): boolean {
+  const segs = path.split('/');
+  const ancestors = segs.slice(0, -1).map((_, i) => segs.slice(0, i + 1).join('/'));
   let ignored = false;
   for (const raw of patterns) {
     const negate = raw.startsWith('!');
-    const p = negate ? raw.slice(1) : raw;
-    const pattern = p.endsWith('/') ? `**/${p}**` : p; // A directory pattern such as `dist/` becomes `**/dist/**` and matches at any depth. That is the gitignore rule for a directory.
-    if (minimatch(path, pattern, { matchBase: true, dot: pattern.includes('**') })) ignored = !negate;
+    let p = negate ? raw.slice(1) : raw;
+    const dirOnly = p.endsWith('/');
+    if (dirOnly) p = p.slice(0, -1);
+    // Compatibility, not gitignore: a directory pattern (`migrations/versions/`) matches at
+    // any depth unless a leading `/` anchors it. Repositories rely on this older behavior.
+    const anchored = p.startsWith('/') || (p.includes('/') && !dirOnly);
+    if (p.startsWith('/')) p = p.slice(1);
+    const candidates = dirOnly ? ancestors : [...ancestors, path];
+    const opts = { dot: p.includes('**') };
+    const test = (c: string): boolean => {
+      if (anchored) return minimatch(c, p, opts);
+      if (!p.includes('/')) return minimatch(c.slice(c.lastIndexOf('/') + 1), p, opts); // A bare name matches at any depth.
+      return minimatch(c, `**/${p}`, { dot: true });
+    };
+    const hit = candidates.some(test);
+    if (hit) ignored = !negate;
   }
   return ignored;
 }
