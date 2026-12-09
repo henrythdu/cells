@@ -47,6 +47,8 @@ export interface TsFacts {
   configs: Map<string, Map<string, string[]> | null>;
   /** A map from file to the aliases of its nearest config. Null means that no config exists on the ancestor chain. */
   fileConfigs: Map<string, Map<string, string[]> | null>;
+  /** A directory to its package scope: the nearest `package.json` at or above it, and its `imports` field. */
+  scopes: Map<string, { dir: string; imports: Record<string, unknown> | null } | null>;
 }
 
 const factsByCtx = new WeakMap<ResolveCtx, TsFacts>();
@@ -54,7 +56,7 @@ export function factsOf(ctx: ResolveCtx): TsFacts {
   let f = factsByCtx.get(ctx);
   if (!f) {
     const base = ctx.baseDir ?? '.';
-    f = { packages: workspacePackages(ctx.files, base, ctx, rootWorkspaceGlobs(base)), configs: new Map(), fileConfigs: new Map() };
+    f = { packages: workspacePackages(ctx.files, base, ctx, rootWorkspaceGlobs(base)), configs: new Map(), fileConfigs: new Map(), scopes: new Map() };
     factsByCtx.set(ctx, f);
   }
   return f;
@@ -133,13 +135,17 @@ function readTsconfig(filePath: string): Record<string, unknown> | null {
  * (a RangeError). The visiting guard, which sets the cache entry before the recursion,
  * also terminates a cycle across files. The result is memoized per file. The function is pure.
  */
+/** The target lists of the implicit `*` alias that a `baseUrl` creates, so a child config can
+ *  tell it apart from an explicit `paths["*"]`. */
+const IMPLICIT_STAR = new WeakSet<string[]>();
+
 function configAliases(configPath: string, baseDir: string, cache: Map<string, Map<string, string[]> | null>): Map<string, string[]> | null {
   const hit = cache.get(configPath);
   if (hit !== undefined) return hit;
   cache.set(configPath, null); // The visiting guard. A cycle reads the placeholder and does not recurse again.
   let merged: Map<string, string[]> | null = null;
   if (existsSync(join(baseDir, configPath))) {
-    const cfg = readTsconfig(join(baseDir, configPath)) as { extends?: string; compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } } | null;
+    const cfg = readTsconfig(join(baseDir, configPath)) as { extends?: string | string[]; compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } } | null;
     if (cfg) {
       // An EXISTING config that parses is TERMINAL for the ancestor walk of `aliasesForFile`,
       // so the function returns a map, at least an empty one, and never null. Null used to
@@ -147,15 +153,29 @@ function configAliases(configPath: string, baseDir: string, cache: Map<string, M
       // nested project without paths and applied the aliases of the ROOT to its files. That
       // cross-project contamination is exactly what the owning-program model forbids.
       merged = new Map();
-      if (typeof cfg.extends === 'string' && !cfg.extends.startsWith('@')) {
-        const ext = posix.normalize(posix.join(posix.dirname(configPath), cfg.extends));
+      // `extends` is a path or a list of paths, merged left to right. Only a relative value is
+      // read: a package name (`@tsconfig/...`, `tsconfig/base`) lives in node_modules, which the
+      // importer never reads. tsc accepts a path without `.json`.
+      const exts = (Array.isArray(cfg.extends) ? cfg.extends : [cfg.extends]).filter((e): e is string => typeof e === 'string' && /^\.\.?\//.test(e));
+      for (const e of exts) {
+        let ext = posix.normalize(posix.join(posix.dirname(configPath), e));
+        if (!existsSync(join(baseDir, ext)) && existsSync(join(baseDir, `${ext}.json`))) ext += '.json';
         const parent = configAliases(ext, baseDir, cache);
-        if (parent) merged = new Map(parent);
+        if (parent) for (const [k, v] of parent) merged.set(k, v);
+      }
+      const dir = posix.dirname(configPath);
+      const baseUrl = cfg.compilerOptions?.baseUrl;
+      const base = baseUrl && baseUrl !== '.' ? posix.normalize(`${dir}/${baseUrl}`) : dir;
+      // A `baseUrl` resolves bare specifiers against itself: an implicit `*` alias. The config's
+      // own baseUrl replaces an inherited implicit one, and an explicit `paths["*"]` always wins.
+      const star = merged.get('*');
+      if (baseUrl && (star === undefined || IMPLICIT_STAR.has(star))) {
+        const implicit = [posix.normalize(`${base}/*`)];
+        IMPLICIT_STAR.add(implicit);
+        merged.set('*', implicit);
       }
       const paths = cfg.compilerOptions?.paths;
       if (paths) {
-        const dir = posix.dirname(configPath);
-        const base = cfg.compilerOptions?.baseUrl && cfg.compilerOptions.baseUrl !== '.' ? posix.normalize(`${dir}/${cfg.compilerOptions.baseUrl}`) : dir;
         for (const [alias, targets] of Object.entries(paths)) {
           merged.set(
             alias,
@@ -190,47 +210,65 @@ function aliasesForFile(file: string, facts: TsFacts, baseDir: string): Map<stri
 
 // --- The workspace package map ---
 
-/** Return the first string in an object of conditional exports, and recurse into the nested
- *  conditionals, in the priority order types, import, module, and default. The function is
- *  pure. */
-function firstString(obj: Record<string, unknown>): string | undefined {
-  for (const k of ['types', 'import', 'module', 'default']) {
-    const v = obj[k];
-    if (typeof v === 'string') return v;
-    if (v && typeof v === 'object' && !Array.isArray(v)) return firstString(v as Record<string, unknown>);
+/** The condition keys that cells follows, in priority order. `types` comes first so a
+ *  types-only export still names a file; every target is probed, so a `dist/*.d.ts` that does
+ *  not exist in a source checkout falls through to the next condition. */
+const CONDITIONS = ['types', 'import', 'module', 'require', 'node', 'default'];
+
+/** Every target string of an `exports` or `imports` value, in priority order: a string, a
+ *  fallback array, or a (nested) conditions object. A `null` target blocks the subpath and gives
+ *  no targets. The function is pure. */
+function allTargets(v: unknown): string[] {
+  if (typeof v === 'string') return [v];
+  if (Array.isArray(v)) return v.flatMap(allTargets);
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    // The known conditions first, then any custom one (`source`, `development`, `@org/source`)
+    // in object order: every target is probed, so an extra candidate is safe.
+    const keys = [...CONDITIONS.filter((k) => k in o), ...Object.keys(o).filter((k) => !CONDITIONS.includes(k))];
+    return keys.flatMap((k) => allTargets(o[k]));
   }
-  return undefined;
+  return [];
 }
 
-/** Return the value of an exports field as a string: the value itself when it is a string, or
- *  the first string of a conditional object. Otherwise undefined. The function is pure. */
-function targetString(v: unknown): string | undefined {
-  if (typeof v === 'string') return v;
-  if (v && typeof v === 'object' && !Array.isArray(v)) return firstString(v as Record<string, unknown>);
-  return undefined;
-}
-
-/** Return the target of an `exports` subpath of a `package.json` as a source file, or null. The function is pure. */
-function exportsTarget(exports: Record<string, unknown> | null, key: string): string | null {
-  if (!exports) return null;
-  return targetString(exports[key]) ?? null;
-}
-
-/** Match an exports wildcard key against the subpath and return the target, or null. For
- *  example `./features/*` matches `features/x`, and `./*` matches anything. The function
- *  substitutes the subpath for the `*`. It is pure. */
-function wildcardTarget(exports: Record<string, unknown> | null, rest: string): string | null {
-  if (!exports) return null;
-  for (const [key, value] of Object.entries(exports)) {
+/** Match a subpath (`./features/x.js` for `exports`, `#lib/x` for `imports`) against the keys
+ *  of the map, the way Node does: an exact key first, then the pattern key with the LONGEST
+ *  prefix (then the longest key), where the text after the `*` must match too. Return the
+ *  targets with the `*` replaced, `[]` for a blocked (null) subpath, or null when no key
+ *  matches. The function is pure. */
+function matchSubpath(map: Record<string, unknown>, spec: string): string[] | null {
+  if (Object.hasOwn(map, spec) && !spec.includes('*')) return allTargets(map[spec]);
+  let best: { prefix: string; suffix: string; key: string } | null = null;
+  for (const key of Object.keys(map)) {
     const star = key.indexOf('*');
-    if (star === -1) continue;
-    const prefix = key.slice(0, star); // For example './features/'. The keys carry the leading './'.
-    if (prefix.length < 2 || !rest.startsWith(prefix.slice(2))) continue;
-    const target = targetString(value);
-    if (!target || !target.includes('*')) continue;
-    return target.replace('*', rest.slice(prefix.length - 2));
+    if (star === -1 || key.indexOf('*', star + 1) !== -1) continue;
+    const prefix = key.slice(0, star);
+    const suffix = key.slice(star + 1);
+    if (spec.length < key.length || !spec.startsWith(prefix) || !spec.endsWith(suffix)) continue;
+    if (!best || prefix.length > best.prefix.length || (prefix.length === best.prefix.length && key.length > best.key.length)) best = { prefix, suffix, key };
+  }
+  if (!best) return null;
+  const mid = spec.slice(best.prefix.length, spec.length - best.suffix.length);
+  return allTargets(map[best.key]).map((t) => t.replaceAll('*', mid));
+}
+
+/** Return the first relative target (`./...`) that probes to a file below `dir`, or null. */
+function probeTargets(targets: string[], dir: string, ctx: ResolveCtx): string | null {
+  for (const t of targets) {
+    if (!t.startsWith('./')) continue;
+    const hit = probeCandidates(join(dir, t.slice(2)), ctx);
+    if (hit) return hit;
   }
   return null;
+}
+
+/** Normalize an `exports` field to a subpath map. A string, an array, or a conditions object
+ *  with no `.`-keys is the sugar form for `{ ".": value }`. The function is pure. */
+function exportsMap(v: unknown): Record<string, unknown> | null {
+  if (typeof v === 'string' || Array.isArray(v)) return { '.': v };
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  return Object.keys(o).some((k) => k.startsWith('.')) ? o : { '.': o };
 }
 
 /**
@@ -331,12 +369,11 @@ function workspacePackages(files: ReadonlySet<string>, baseDir: string, ctx: Res
           const pkg = JSON.parse(readFileSync(pj, 'utf8')) as Record<string, unknown>;
           const name = typeof pkg.name === 'string' ? pkg.name : undefined;
           if (name && !map.has(name)) {
-            const exports = pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) ? (pkg.exports as Record<string, unknown>) : null;
-            const dot = exportsTarget(exports, '.');
-            let main: string | undefined;
-            if (typeof pkg.main === 'string') main = pkg.main;
-            else if (typeof pkg.types === 'string') main = pkg.types;
-            const entry = probeCandidates(join(dir, (dot ?? main ?? 'src/index.ts').replace(/^\.\//, '')), ctx);
+            const exports = exportsMap(pkg.exports);
+            // The `.` export targets in condition order, then main, types, and the source default.
+            // Each one is probed, so a types-first `dist/index.d.ts` with no build falls through.
+            const fallbacks = [pkg.main, pkg.types, 'src/index.ts'].filter((x): x is string => typeof x === 'string').map((x) => (x.startsWith('./') ? x : `./${x}`));
+            const entry = probeTargets([...allTargets(exports?.['.']), ...fallbacks], dir, ctx);
             map.set(name, { dir, exports, entry });
           }
         } catch {
@@ -370,6 +407,8 @@ const REMAP_SUFFIXES: [RegExp, string][] = [
   [/\.mjs$/, '.mts'], // NodeNext: .mjs and .mts are a pair
   [/\.cjs$/, '.ts'],
   [/\.cjs$/, '.cts'], // NodeNext: .cjs and .cts are a pair
+  [/\.d\.ts$/, '.ts'], // A types-first export (`dist/index.d.ts`) maps to its source (`src/index.ts`)
+  [/\.d\.ts$/, '.tsx'],
 ];
 
 /** Expand one base path into its probe list: the base as written, then the base with `dist/` changed to `src/`. */
@@ -431,16 +470,11 @@ function resolvePackageSpec(spec: string, map: Map<string, PkgInfo>, ctx: Resolv
     if (!pkg) continue;
     const rest = parts.slice(i).join('/');
     if (!rest) return { matched: true, toFile: pkg.entry };
-    // 1) The exact exports subpath key (for example `exports["./with-module"]`).
-    const exact = exportsTarget(pkg.exports, `./${rest}`);
-    if (exact) {
-      const t = probeCandidates(join(pkg.dir, exact.replace(/^\.\//, '')), ctx);
-      if (t) return { matched: true, toFile: t };
-    }
-    // 2) The wildcard exports key (for example `exports["./*"] = "./src/*"` or `"./features/*"`).
-    const wild = wildcardTarget(pkg.exports, rest);
-    if (wild) {
-      const t = probeCandidates(join(pkg.dir, wild.replace(/^\.\//, '')), ctx);
+    // 1) and 2) The exports subpath: the exact key, then the most specific pattern key (for
+    //    example `exports["./*"] = "./src/*"` or `"./features/*.js"`). Every target is probed.
+    const targets = pkg.exports ? matchSubpath(pkg.exports, `./${rest}`) : null;
+    if (targets) {
+      const t = probeTargets(targets, pkg.dir, ctx);
       if (t) return { matched: true, toFile: t };
     }
     // 3) The heuristic for no exports field: the Node semantics make `name/rest` resolve to
@@ -459,6 +493,29 @@ function resolvePackageSpec(spec: string, map: Map<string, PkgInfo>, ctx: Resolv
     return { matched: pkg.entry !== null, toFile: null };
   }
   return { matched: false, toFile: null };
+}
+
+/** Return the package scope of a directory: the nearest `package.json` at or above it (up to
+ *  the scan root) and its `imports` field, or null when there is none. Memoized per directory. */
+function packageScope(dir: string, ctx: ResolveCtx, facts: TsFacts): { dir: string; imports: Record<string, unknown> | null } | null {
+  const hit = facts.scopes.get(dir);
+  if (hit !== undefined) return hit;
+  let scope: { dir: string; imports: Record<string, unknown> | null } | null = null;
+  const pj = join(ctx.baseDir ?? '.', dir, 'package.json');
+  if (existsSync(pj)) {
+    let imports: Record<string, unknown> | null = null;
+    try {
+      const v = (JSON.parse(readFileSync(pj, 'utf8')) as { imports?: unknown }).imports;
+      if (v && typeof v === 'object' && !Array.isArray(v)) imports = v as Record<string, unknown>;
+    } catch {
+      /* A malformed package.json still closes the scope, with no imports. */
+    }
+    scope = { dir, imports };
+  } else if (dir !== '.') {
+    scope = packageScope(dirname(dir), ctx, facts);
+  }
+  facts.scopes.set(dir, scope);
+  return scope;
 }
 
 /** Resolve a relative specifier (`./x`, `../x`, `.`, `..`) against the directory of the
@@ -491,7 +548,6 @@ export function resolveOne(spec: string, sourcePath: string, ctx: ResolveCtx, fa
   const q = spec.indexOf('?');
   if (q !== -1) spec = spec.slice(0, q);
   if (spec.startsWith('.')) return { toFile: resolveRelative(spec, sourcePath, ctx), local: true };
-
   // The `paths` aliases of tsconfig, through the tsconfig chain of the FILE itself: the
   // nearest config, walking up. A merged map would apply the aliases of one project to
   // unrelated files. The longest alias prefix wins, and a mapped target that is missing is a
@@ -515,10 +571,30 @@ export function resolveOne(spec: string, sourcePath: string, ctx: ResolveCtx, fa
         // collapse before the edge meets the census, which is a literal check of membership.
         if (hit) return { toFile: posix.normalize(hit), local: true };
       }
+      // An alias into node_modules (`"typebox": ["./node_modules/typebox"]`) names an external
+      // package that the census never holds, so its miss is not local evidence.
+      if (targets.every((t) => t.split('/').includes('node_modules'))) return { toFile: null, local: false };
       if (star === -1 || prefix.length >= 2) return { toFile: null, local: true }; // A specific alias means a broken local import.
       break; // The catch-all alias missed, which is not local evidence. Try the workspace or an external package.
     }
   }
+  if (spec.startsWith('#')) {
+    // Node subpath imports, AFTER the tsconfig paths (the tsc order), from the `imports` field
+    // of the NEAREST package.json only. With no such field the spec falls through to today's
+    // rule, so the virtual `#app`/`#imports` modules of Nuxt and Nitro stay silent.
+    const scope = packageScope(dirname(sourcePath), ctx, facts);
+    if (scope?.imports) {
+      const targets = matchSubpath(scope.imports, spec);
+      if (targets === null) return { toFile: null, local: true }; // The field exists and no key matches: a broken local import.
+      const hit = probeTargets(targets, scope.dir, ctx);
+      if (hit) return { toFile: hit, local: true };
+      const bare = targets.find((t) => !t.startsWith('./'));
+      if (bare === undefined) return { toFile: null, local: true };
+      const pkg = resolvePackageSpec(bare, facts.packages, ctx); // `"#dep": "lodash"` maps to a package, usually external.
+      return { toFile: pkg.toFile, local: pkg.matched };
+    }
+  }
+
   // An alias-style prefix with no mapping looks local, and it is probably a broken import or a
   // missing `paths` entry in tsconfig. `@/` and `~/` are the convention of webpack and vite,
   // and `#/` is the convention of Nuxt and Nitro.

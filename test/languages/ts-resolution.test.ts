@@ -270,3 +270,96 @@ describe('external classification', () => {
     expect(resolve('@scope/pkg/sub', 'src/app.ts', ctx)).toEqual({ toFile: null, local: false });
   });
 });
+
+describe('exports conditions and patterns', () => {
+  const ws = (exportsField: unknown) => ({
+    'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/*'] }),
+    'packages/ui/package.json': JSON.stringify({ name: '@acme/ui', exports: exportsField }),
+  });
+
+  it('a types-first export with no build resolves to the source (dist/index.d.ts → src/index.ts)', () => {
+    const { ctx } = fixture(['src/main.ts', 'packages/ui/src/index.ts'], ws({ '.': { types: './dist/index.d.ts', import: './dist/index.js' } }));
+    expect(resolve('@acme/ui', 'src/main.ts', ctx)).toEqual({ toFile: 'packages/ui/src/index.ts', local: true });
+  });
+
+  it('a fallback array is walked in order', () => {
+    const { ctx } = fixture(['src/main.ts', 'packages/ui/src/b.ts'], ws({ '.': ['./src/missing.ts', './src/b.ts'] }));
+    expect(resolve('@acme/ui', 'src/main.ts', ctx)).toEqual({ toFile: 'packages/ui/src/b.ts', local: true });
+  });
+
+  it('the most specific pattern wins, and text after the * must match', () => {
+    const { ctx } = fixture(['src/main.ts', 'packages/ui/src/all/internal/x.ts', 'packages/ui/src/int/x.ts'], ws({ './*': './src/all/*.ts', './internal/*.js': './src/int/*.ts' }));
+    expect(resolve('@acme/ui/internal/x.js', 'src/main.ts', ctx)).toEqual({ toFile: 'packages/ui/src/int/x.ts', local: true });
+    expect(resolve('@acme/ui/internal/x', 'src/main.ts', ctx)).toEqual({ toFile: 'packages/ui/src/all/internal/x.ts', local: true });
+  });
+});
+
+describe('subpath imports (#)', () => {
+  it('resolves from the nearest package.json imports field', () => {
+    const { ctx } = fixture(['src/a.ts', 'src/lib/util.ts'], { 'package.json': JSON.stringify({ imports: { '#lib/*': './src/lib/*.ts' } }) });
+    expect(resolve('#lib/util', 'src/a.ts', ctx)).toEqual({ toFile: 'src/lib/util.ts', local: true });
+  });
+
+  it('an imports field with no matching key is a broken local import', () => {
+    const { ctx } = fixture(['src/a.ts'], { 'package.json': JSON.stringify({ imports: { '#lib/*': './src/lib/*.ts' } }) });
+    expect(resolve('#nope', 'src/a.ts', ctx)).toEqual({ toFile: null, local: true });
+  });
+
+  it('a bare target is an external package', () => {
+    const { ctx } = fixture(['src/a.ts'], { 'package.json': JSON.stringify({ imports: { '#dep': 'lodash' } }) });
+    expect(resolve('#dep', 'src/a.ts', ctx)).toEqual({ toFile: null, local: false });
+  });
+
+  it('only the NEAREST package.json counts: a member without imports does not use the root field', () => {
+    const { ctx } = fixture(['pkg/src/a.ts', 'src/lib/util.ts'], { 'package.json': JSON.stringify({ imports: { '#lib/*': './src/lib/*.ts' } }), 'pkg/package.json': '{}' });
+    expect(resolve('#lib/util', 'pkg/src/a.ts', ctx).toFile).toBe(null);
+  });
+
+  it('tsconfig paths come before the imports field (the tsc order)', () => {
+    const { ctx } = fixture(['src/a.ts', 'src/lib/util.ts'], {
+      'package.json': JSON.stringify({ imports: { '#lib/*': './src/lib/*.ts' } }),
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: 'src', paths: { '#/*': ['./*'] } } }),
+    });
+    expect(resolve('#/lib/util', 'src/a.ts', ctx)).toEqual({ toFile: 'src/lib/util.ts', local: true });
+  });
+
+  it('a custom condition pointing at the source is probed too', () => {
+    const { ctx } = fixture(['src/a.ts', 'src/real.ts'], { 'package.json': JSON.stringify({ imports: { '#x': { types: './dist/x.d.ts', source: './src/real.ts' } } }) });
+    expect(resolve('#x', 'src/a.ts', ctx)).toEqual({ toFile: 'src/real.ts', local: true });
+  });
+
+  it('no imports field: Nuxt-style virtual modules (#app) stay silent', () => {
+    const { ctx } = fixture(['src/a.ts'], { 'package.json': '{}' });
+    expect(resolve('#app', 'src/a.ts', ctx)).toEqual({ toFile: null, local: false });
+  });
+});
+
+describe('tsconfig baseUrl and extends', () => {
+  it('baseUrl without paths resolves bare specifiers, and an unknown one stays external', () => {
+    const { ctx } = fixture(['src/a.ts', 'src/components/Button.ts'], { 'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: 'src' } }) });
+    expect(resolve('components/Button', 'src/a.ts', ctx)).toEqual({ toFile: 'src/components/Button.ts', local: true });
+    expect(resolve('react', 'src/a.ts', ctx)).toEqual({ toFile: null, local: false });
+  });
+
+  it("a child's own baseUrl replaces the parent's implicit one", () => {
+    const { ctx } = fixture(['app/x.ts', 'src/x.ts', 'web/a.ts'], {
+      'tsconfig.base.json': JSON.stringify({ compilerOptions: { baseUrl: 'src' } }),
+      'tsconfig.json': JSON.stringify({ extends: './tsconfig.base', compilerOptions: { baseUrl: 'app' } }),
+    });
+    expect(resolve('x', 'web/a.ts', ctx)).toEqual({ toFile: 'app/x.ts', local: true });
+  });
+
+  it('extends without .json, and an extends array merged left to right', () => {
+    const { ctx } = fixture(['src/a.ts', 'src/one.ts', 'src/two.ts'], {
+      'one.json': JSON.stringify({ compilerOptions: { paths: { '@x': ['./src/one.ts'] } } }),
+      'two.json': JSON.stringify({ compilerOptions: { paths: { '@x': ['./src/two.ts'] } } }),
+      'tsconfig.json': JSON.stringify({ extends: ['./one', './two'] }),
+    });
+    expect(resolve('@x', 'src/a.ts', ctx)).toEqual({ toFile: 'src/two.ts', local: true });
+  });
+
+  it('an alias into node_modules is external, not a broken local import', () => {
+    const { ctx } = fixture(['src/a.ts'], { 'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { typebox: ['./node_modules/typebox'] } } }) });
+    expect(resolve('typebox', 'src/a.ts', ctx)).toEqual({ toFile: null, local: false });
+  });
+});
