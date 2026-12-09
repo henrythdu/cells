@@ -295,7 +295,8 @@ export function createTreeSitterImporter<U = unknown>(spec: TreeSitterImporterSp
             .map((f) => spec.crateRootOf!(f.path, baseDir))
             .filter((r): r is string => r !== null),
         );
-        if (roots.size > 1) {
+        const namespaced = roots.size > 1;
+        if (namespaced) {
           // Path identity only. The crate-prefix shape (`crate::` becomes `<crate>::`) is the
           // module-key grammar of rust. A content-keyed language (the `moduleKeyOf` of java)
           // has no crate concept, and to graft `<crate>::` onto a plain FQN would forge an
@@ -307,42 +308,38 @@ export function createTreeSitterImporter<U = unknown>(spec: TreeSitterImporterSp
             if (!r || r === '.') return m; // A crate at the scan root has no prefix.
             return m === 'crate' ? r : `${r}::${m.slice('crate::'.length)}`;
           };
-          if (spec.crateNameOf) {
-            // Read each manifest one time. `aliasByName` runs per file and per submodule, and
-            // to read the same few `Cargo.toml` files hundreds of times synchronously would
-            // dominate a big workspace scan. The map also goes to `analyze` of the spec as
-            // `ctx.crateNameByRoot`, for the registration of a re-export under the crate-name
-            // form.
-            nameByRoot = new Map<string, string | null>();
-            for (const r of roots) {
-              const name = spec.crateNameOf(r, baseDir);
-              nameByRoot.set(r, name);
-              if (name) crateNames.add(name);
-            }
-            // The crate at the scan root ('.') keeps the plain `crate::...` keys, and the code
-            // NEVER aliases it by name. Its name must NOT count as a workspace member. If it
-            // did, a binary that references the root library by name would be classified
-            // internal, would fail to resolve, and would raise a false unresolved flag. It
-            // would otherwise be silently external. This case is rare, and the import stays
-            // external.
-            const scanRootName = roots.has('.') ? (nameByRoot.get('.') ?? null) : null;
-            if (scanRootName) crateNames.delete(scanRootName);
-            // A namespaced key is addressed by the crate ROOT PATH. A use addresses the crate
-            // by its `Cargo.toml` NAME. Alias every key, so `headroom_core::...` becomes
-            // `crates/headroom-core::...`.
-            aliasByName = (key, root) => {
-              if (!root || root === '.' || !nameByRoot) return;
-              const name = nameByRoot.get(root);
-              if (!name) return;
-              const prefix = `${root}::`;
-              let rest: string | null = null;
-              if (key === root) rest = '';
-              else if (key.startsWith(prefix)) rest = key.slice(prefix.length);
-              if (rest === null) return;
-              const alias = rest ? `${name}::${rest}` : name;
-              if (!moduleToFile.has(alias)) addModule(alias, moduleToFile.get(key)!);
-            };
+        }
+        if (spec.crateNameOf) {
+          // Read each manifest one time. `aliasByName` runs per file and per submodule, and
+          // to read the same few `Cargo.toml` files hundreds of times synchronously would
+          // dominate a big workspace scan.
+          const names = new Map<string, string | null>();
+          for (const r of roots) {
+            const name = spec.crateNameOf(r, baseDir);
+            names.set(r, name);
+            if (name) crateNames.add(name);
           }
+          // `ctx.crateNameByRoot` drives the crate-name form of re-exports, which only
+          // namespaced keys need.
+          if (namespaced) nameByRoot = names;
+          // A use addresses a crate by its `Cargo.toml` NAME, and the module keys by the crate
+          // ROOT PATH (`crates/headroom-core::...`), or by `crate::` for an unprefixed crate
+          // (the only crate, or the one at the scan root). Alias every key, so
+          // `headroom_core::...` resolves, and so do the `use own_crate::...` paths of a
+          // crate's own bins, tests, and examples (the `cargo new` layout).
+          aliasByName = (key, root) => {
+            if (!root) return;
+            const name = names.get(root);
+            if (!name) return;
+            const ns = !namespaced || root === '.' ? 'crate' : root;
+            const prefix = `${ns}::`;
+            let rest: string | null = null;
+            if (key === ns) rest = '';
+            else if (key.startsWith(prefix)) rest = key.slice(prefix.length);
+            if (rest === null) return;
+            const alias = rest ? `${name}::${rest}` : name;
+            if (!moduleToFile.has(alias)) addModule(alias, moduleToFile.get(key)!);
+          };
         }
       }
       const moduleToFile = new Map<string, string>();
