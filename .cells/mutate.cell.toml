@@ -21,6 +21,7 @@ requires = [
   "importers",
   "validate",
   "celledit",
+  "view",
 ]
 
 layer = 6

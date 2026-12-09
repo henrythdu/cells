@@ -2,6 +2,7 @@ name = "view"
 purpose = "Format the partition for human navigation: cell list, single-cell detail, size report, and the health (four-check) report."
 provides = [
   "formatCellList",
+  "formatUnassignedHints",
   "formatCellShow",
   "CellSmell",
   "formatSizeReport",
@@ -10,5 +11,5 @@ provides = [
   "PeelCandidate",
   "HealthValues",
 ]
-requires = ["declaration", "crossings", "payload"]
+requires = ["declaration", "crossings", "payload", "validate"]
 layer = 3

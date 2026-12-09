@@ -62,13 +62,12 @@ RULES
   leakage    undeclared = GATE (exit 1)   import a cell you don't require
             stale = info (exit 0)            require one never imported (data dep? future plan?)
   membrane   stale provide = info (exit 0)   provide no owned file references (drift — fix code or membrane)
-  integrity  GATE (exit 1)   file in two cells; owned file missing; undeclared ref
+  integrity  GATE (exit 1)   file in two cells; owned file missing; undeclared ref;
+                             code file in no cell (assign it, or add it to .cells/ignore)
   size       warning         payload over the ceiling — max-payload-tokens (config.toml,
                              default 16000) or the cell's own ceiling = N override
   structure  warning         a cycle (ADP), an edge to a higher layer (Direction),
                              or a stable cell depending on a less-stable one (SDP)
-  orphans    visibility      unowned files aren't violations; list shows them,
-                             .cells/ignore hides the intentional ones
 
 GLOSSARY (structure terms, plain English)
   ADP — Acyclic Dependencies:        no cycles between cells

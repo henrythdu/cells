@@ -1,6 +1,7 @@
 import type { CellMetrics, Crossing } from './crossings.js';
 import { type Cell, STUB_PURPOSE } from './declaration.js';
 import type { CellSize } from './payload.js';
+import type { UnassignedHint } from './validate.js';
 
 /**
  * The per-cell health signals for `list --verbose`. Every field is already computed
@@ -65,9 +66,7 @@ export function formatCellList(
   const stubSuffix = ' (stub)';
   // The width must fit the rendered label, because a stub cell adds a 7-character suffix. Otherwise the columns do not align.
   const width = Math.max(...names.map((n) => (declarations[n]?.purpose === STUB_PURPOSE ? n.length + stubSuffix.length : n.length)), 4);
-  const orphans = `orphan${pl(orphanFiles.length)}`;
-
-  const lines: string[] = [`${names.length} cells · ${totalFiles} files · ${orphanFiles.length} ${orphans}`];
+  const lines: string[] = [`${names.length} cells · ${totalFiles} files · ${orphanFiles.length} unassigned`];
   for (const name of names) {
     const s = sizes[name];
     const fileStr = s ? `${s.files} file${pl(s.files)}` : '? files';
@@ -83,7 +82,7 @@ export function formatCellList(
   }
   if (orphanFiles.length > 0) {
     lines.push('');
-    lines.push('unowned (assign or add to .cells/ignore):');
+    lines.push('unassigned — health fails until each is assigned or added to .cells/ignore:');
     const sorted = [...orphanFiles].sort(); // Copy the list. The array of the caller stays unchanged.
     const shown = sorted.slice(0, ORPHAN_LIST_CAP);
     for (const f of shown) {
@@ -275,8 +274,10 @@ export function formatSizeReport(entries: { name: string; size: CellSize; peel?:
 export interface HealthValues {
   cellCount: number;
   fileCount: number;
-  /** The census files that no cell owns. This is the partition coverage signal: it informs and never gates. */
-  orphanCount: number;
+  /** The census files that no cell owns and no ignore pattern matches. Each one is a violation. */
+  unassignedCount: number;
+  /** The rendered advice for them (`formatUnassignedHints`), already capped unless verbose. */
+  unassignedLines: string[];
   crossingCount: number;
   violationCount: number;
   violationDetails: string[];
@@ -328,7 +329,7 @@ export function formatHealthReport(v: HealthValues, verbose = false, gateOk: boo
   const pct = Math.round(v.maxPercent * 100);
 
   const lines: string[] = [];
-  lines.push(`  ${valOk ? '✓' : '✗'} validate  ${valOk ? `     (${v.cellCount} cells, ${v.fileCount} files${v.orphanCount > 0 ? `, ${v.orphanCount} orphan${pl(v.orphanCount)}` : ''})` : `     (${v.violationCount} violations)`}`);
+  lines.push(`  ${valOk ? '✓' : '✗'} validate  ${valOk ? `     (${v.cellCount} cells, ${v.fileCount} files)` : `     (${v.violationCount} violations${v.unassignedCount > 0 ? `: ${v.unassignedCount} unassigned file(s)` : ''})`}`);
   lines.push(`  ${xOk ? '✓' : '✗'} crossings ${xOk ? `    (${v.crossingCount} edges${v.staleCount > 0 ? `, ${v.staleCount} stale` : ''})` : `    (${v.crossingCount} edges, ${v.undeclaredCount} undeclared)`}`);
   if (!xOk && verbose) {
     // --verbose: name the failing edges here. This avoids a second run of `cells crossings`
@@ -363,7 +364,6 @@ export function formatHealthReport(v: HealthValues, verbose = false, gateOk: boo
     lines.push(warnings.length > 0 ? `→ Gate passed with ${warnings.length} warning(s). Run ${warnings.map((w) => `\`cells ${w}\``).join(' / ')} for details.${timing}` : `→ All checks passed.${timing}`);
   } else {
     const drill: string[] = [];
-    if (!valOk) drill.push('validate');
     if (!xOk && !verbose) drill.push('crossings'); // already named inline under --verbose
     const drillHint = drill.length > 0 ? ` Run \`cells ${drill.join('` / `cells ')}\` for details.` : '';
     const aside = warnings.length > 0 ? ` (${warnings.length} warning(s) aside)` : '';
@@ -376,6 +376,10 @@ export function formatHealthReport(v: HealthValues, verbose = false, gateOk: boo
 
   // The detail and information sections come BELOW the verdict. They are optional reading on the failing path.
   for (const d of v.violationDetails) lines.push(`  validate: ${d}`);
+  if (v.unassignedCount > 0) {
+    lines.push(`${v.unassignedCount} unassigned file(s) — every code file must be in a cell or in .cells/ignore:`);
+    for (const l of v.unassignedLines) lines.push(`  ${l}`);
+  }
   if (v.staleCount > 0) {
     lines.push(`(info) ${v.staleCount} stale require(s) — declared but no import found (maybe a data dependency or future plan):`);
     for (const s of v.staleEdges) lines.push(`  ${s}`);
@@ -397,4 +401,26 @@ export function formatHealthReport(v: HealthValues, verbose = false, gateOk: boo
     for (const u of v.unresolvedDetails) lines.push(`  ${u}`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+/** Quote a path for a shell command when it holds anything but plain path characters. */
+const shellPath = (p: string): string => (/^[\w./@+-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
+
+/**
+ * Render the advice for unassigned files, one runnable line per hint: `cells assign <cell>
+ * <files>` for a suggested cell, a create-a-cell line for a new folder inside owned code, an
+ * ignore line for a top-level directory that no cell owns, and a
+ * generic line for each file with no clear owner. The output stops after `cap` lines with a
+ * pointer to `health --verbose`, which passes no cap. Pure.
+ */
+export function formatUnassignedHints(hints: UnassignedHint[], cap = Number.POSITIVE_INFINITY): string[] {
+  const lines: string[] = [];
+  for (const h of hints) {
+    if (h.kind === 'assign') lines.push(`cells assign ${h.cell} ${h.files.map(shellPath).join(' ')}`);
+    else if (h.kind === 'new') lines.push(`${h.files.length} file(s) under ${h.dir}/ are in no cell — create one: \`cells assign ${h.name ?? '<name>'} ${h.files.map(shellPath).join(' ')}\``);
+    else if (h.kind === 'ignore') lines.push(`${h.files.length} file(s) under ${h.dir}/ have no owner nearby — assign them, or add \`/${h.dir}/\` to .cells/ignore`);
+    else for (const f of h.files) lines.push(`${f} — no clear owner: \`cells assign <cell> ${shellPath(f)}\`, or add it to .cells/ignore`);
+  }
+  if (lines.length <= cap) return lines;
+  return [...lines.slice(0, cap), `…and ${lines.length - cap} more line(s) — \`cells health --verbose\` lists all`];
 }

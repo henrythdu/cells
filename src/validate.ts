@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { validCellName } from './assign.js';
 import type { Cell } from './declaration.js';
 import type { ImportEdge } from './imports.js';
 import type { Ownership } from './ownership.js';
@@ -198,7 +199,8 @@ type ViolationKind =
   | 'outside-census' // An owned file that exists on disk but that the census never sees: a skip-listed directory, a non-code extension, or a path outside code-dirs.
   | 'undeclared-cell' // Ownership refers to a cell that has no declaration.
   | 'unknown-require' // A cell requires a cell that has no declaration.
-  | 'unsafe-path'; // An owned path that is absolute or that escapes the repository root.
+  | 'unsafe-path' // An owned path that is absolute or that escapes the repository root.
+  | 'unassigned'; // A census file that no cell owns and `.cells/ignore` does not match. Every code file must be in a cell or ignored.
 
 export interface Violation {
   kind: ViolationKind;
@@ -212,8 +214,9 @@ export interface Violation {
  * disk, and a probe for disk truth (the CLI reads the disk). It returns the violations.
  *
  * Non-overlap is the structural invariant, and the other checks report the health of the
- * partition. An unowned file is NOT a violation: it is neutral visibility that `list` shows,
- * and `.cells/ignore` declares the files that are intentionally free of cells.
+ * partition. Every census file must be in a cell or matched by `.cells/ignore` (which keeps
+ * it out of the census): an unowned census file is an `unassigned` violation, whose detail is
+ * the bare path. `unassignedHints` turns those paths into runnable advice.
  *
  * The legal ownership states:
  *
@@ -223,7 +226,7 @@ export interface Violation {
  *   permanently;
  * - owned and not on disk (`dangling`): the file disappeared, so remove the entry.
  */
-export function validatePartition(ownership: Ownership, declarations: Record<string, Cell>, codeFiles: string[], onDisk: (file: string) => boolean): Violation[] {
+export function validatePartition(ownership: Ownership, declarations: Record<string, Cell>, codeFiles: string[], onDisk: (file: string) => boolean, canonical: (file: string) => string = (f) => f): Violation[] {
   const violations: Violation[] = [];
   const codeSet = new Set(codeFiles);
 
@@ -267,6 +270,10 @@ export function validatePartition(ownership: Ownership, declarations: Record<str
   }
 
   // 3. Undeclared cell: an ownership key with no declaration.
+  for (const file of codeFiles) {
+    if (!owned.has(file) && !owned.has(canonical(file))) violations.push({ kind: 'unassigned', detail: file }); // `canonical` maps a symlink alias to its owned real path.
+  }
+
   for (const cell of Object.keys(ownership)) {
     if (!(cell in declarations)) {
       violations.push({ kind: 'undeclared-cell', detail: `${cell} has no declaration` });
@@ -295,4 +302,71 @@ export function validatePartition(ownership: Ownership, declarations: Record<str
   }
 
   return violations;
+}
+
+/** One line of advice for unassigned files: assign them to the suggested cell, create a cell
+ *  for a new folder inside owned code (`name` is a suggestion, or null), ignore a top-level
+ *  folder that no cell owns, or (no clear owner) assign or ignore each by hand. */
+export type UnassignedHint = { kind: 'assign'; cell: string; files: string[] } | { kind: 'new'; dir: string; name: string | null; files: string[] } | { kind: 'ignore'; dir: string; files: string[] } | { kind: 'none'; files: string[] };
+
+/**
+ * Group unassigned files into hints. The suggested cell of a file is the unique majority
+ * owner of the files directly in its directory, or, when that directory owns nothing, of the
+ * nearest ancestor that does. A tie stops the walk with no suggestion. When no ancestor owns
+ * anything, the file sits in an unowned subtree: its highest directory with no owned file
+ * below it. A TOP-LEVEL unowned subtree (fixtures, examples, scripts) gets an ignore hint. One
+ * nested inside owned code is a new module, so it gets a create-a-cell hint and never an
+ * ignore hint, because ignoring it is the advice that would defeat the gate. A file at the
+ * root with no owner above it gets no suggestion. Pure.
+ */
+export function unassignedHints(unassigned: string[], ownership: Ownership): UnassignedHint[] {
+  const dirOf = (f: string): string => posix.dirname(f);
+  const direct = new Map<string, Map<string, number>>(); // A directory to the owners of the files directly in it.
+  const ownedBelow = new Set<string>(); // Every directory that has an owned file somewhere below it.
+  for (const [cell, files] of Object.entries(ownership)) {
+    for (const f of files) {
+      const d = dirOf(f);
+      const counts = direct.get(d) ?? new Map<string, number>();
+      counts.set(cell, (counts.get(cell) ?? 0) + 1);
+      direct.set(d, counts);
+      for (let a = d; ; a = dirOf(a)) {
+        ownedBelow.add(a);
+        if (a === '.') break;
+      }
+    }
+  }
+  const suggest = (file: string): { cell: string } | { dir: string } | null => {
+    for (let d = dirOf(file); ; d = dirOf(d)) {
+      const counts = direct.get(d);
+      if (counts) {
+        const ranked = [...counts].sort((a, b) => b[1] - a[1]);
+        return ranked.length === 1 || ranked[0][1] > ranked[1][1] ? { cell: ranked[0][0] } : null;
+      }
+      if (d === '.') break;
+    }
+    let top: string | null = null; // The highest ancestor (below the root) with nothing owned under it.
+    for (let d = dirOf(file); d !== '.'; d = dirOf(d)) if (!ownedBelow.has(d)) top = d;
+    return top === null ? null : { dir: top };
+  };
+  const byCell = new Map<string, string[]>();
+  const byDir = new Map<string, string[]>();
+  const none: string[] = [];
+  for (const f of [...unassigned].sort()) {
+    const s = suggest(f);
+    const [map, key] = s === null ? [null, ''] : 'cell' in s ? [byCell, s.cell] : [byDir, s.dir];
+    if (map === null) none.push(f);
+    else map.set(key, [...(map.get(key) ?? []), f]);
+  }
+  const commonDir = (files: string[]): string => {
+    let d = dirOf(files[0]);
+    while (d !== '.' && !files.every((f) => f.startsWith(`${d}/`))) d = dirOf(d);
+    return d;
+  };
+  const dirHint = ([dir, files]: [string, string[]]): UnassignedHint => {
+    if (dirOf(dir) === '.') return { kind: 'ignore', dir, files };
+    const common = commonDir(files);
+    const base = posix.basename(common);
+    return { kind: 'new', dir: common, name: validCellName(base) ? base : null, files };
+  };
+  return [...[...byCell].sort().map(([cell, files]): UnassignedHint => ({ kind: 'assign', cell, files })), ...[...byDir].sort().map(dirHint), ...(none.length > 0 ? [{ kind: 'none' as const, files: none }] : [])];
 }

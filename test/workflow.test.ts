@@ -383,7 +383,7 @@ describe('cells show per-file tokens', () => {
     writeFileSync(join(repo, 'real', 'atom.ts'), 'export const atom = 1;\n');
     symlinkSync(join(repo, 'real', 'atom.ts'), join(repo, 'alias', 'atom.ts'));
     writeFileSync(join(repo, '.cells', 'config.toml'), 'code-dirs = ["."]\n');
-    writeFileSync(join(repo, '.cells', 'ownership.toml'), '[a]\nfiles = ["real/atom.ts"]\n');
+    writeFileSync(join(repo, '.cells', 'ownership.toml'), '[a]\nfiles = ["real/atom.ts", "src/a.ts"]\n');
     // To assign the alias path must reuse the real-path entry and must not create a second owner.
     const out = execSync(`node ${cellsBin} assign b alias/atom.ts`, { cwd: repo, encoding: 'utf8' });
     expect(out).toContain('symlink alias');

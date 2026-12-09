@@ -10,7 +10,8 @@
  * stress runs consume this verdict.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { relative } from 'node:path';
 import { checkLeakage, checkOffMembrane, computeMetrics } from './crossings.js';
 import { recentCommitFiles } from './diff.js';
 import { checkGrammars } from './importers.js';
@@ -32,8 +33,8 @@ import {
   formatStructureReport,
   formatStructureSummary,
 } from './structure.js';
-import { providesDrift, type StaleProvide, validatePartition } from './validate.js';
-import { formatHealthReport, formatSizeReport, type HealthValues, type PeelCandidate } from './view.js';
+import { providesDrift, type StaleProvide, unassignedHints, validatePartition } from './validate.js';
+import { formatHealthReport, formatSizeReport, formatUnassignedHints, type HealthValues, type PeelCandidate } from './view.js';
 
 /**
  * `cells size` reports the context fit: the payload of each cell against the configured
@@ -134,6 +135,16 @@ export function healthVerdict(v: HealthValues): boolean {
   return valOk && xOk && grammarsOk;
 }
 
+/** `health --summary` collapses the unassigned files per directory, one line each. Pure. */
+function groupByDir(files: string[]): string[] {
+  const byDir = new Map<string, number>();
+  for (const f of files) {
+    const d = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
+    byDir.set(d, (byDir.get(d) ?? 0) + 1);
+  }
+  return [...byDir].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([d, n]) => `${d}/: ${n} unassigned`);
+}
+
 /**
  * `health --summary` groups the unresolved entries by file and collapses each group to
  * one line. The file is the triage unit: the 161 OpenCL headers from one file in
@@ -165,12 +176,20 @@ export async function cmdHealth(ctx: CellsContext, verbose = false, summary = fa
   const { config, declarations, ownership } = ctx;
   const codeFiles = listCodeFiles();
   warnIfNoCodeFiles(config, codeFiles);
-  const orphanCount = codeFiles.length - new Set(Object.values(ownership).flat()).size; // The census count minus the owned count: the partition coverage number.
 
   const { crossings, edges, uncoveredExts, unresolved } = await loadCrossings(ownership, false);
   const visibleUncoveredExts = uncoveredExts.filter((e) => !config.ignoreBlindExts.includes(e));
 
-  const violations = validatePartition(ownership, declarations, codeFiles, existsSync);
+  const root = realpathSync('.');
+  const canonical = (f: string): string => {
+    try {
+      return relative(root, realpathSync(f)).replace(/\\/g, '/');
+    } catch {
+      return f;
+    }
+  };
+  const violations = validatePartition(ownership, declarations, codeFiles, existsSync, canonical);
+  const unassigned = violations.filter((v) => v.kind === 'unassigned').map((v) => v.detail);
   const grammarResults = await checkGrammars();
   const leakage = checkLeakage(crossings, declarations);
   const offMembrane = checkOffMembrane(edges, ownership, declarations);
@@ -206,10 +225,11 @@ export async function cmdHealth(ctx: CellsContext, verbose = false, summary = fa
   const values: HealthValues = {
     cellCount: cellNames.length,
     fileCount: codeFiles.length,
-    orphanCount,
+    unassignedCount: unassigned.length,
+    unassignedLines: summary ? groupByDir(unassigned) : formatUnassignedHints(unassignedHints(unassigned, ownership), verbose ? undefined : 20),
     crossingCount: crossings.length,
     violationCount: violations.length,
-    violationDetails: violations.map((v) => `${v.kind} — ${v.detail}`),
+    violationDetails: violations.filter((v) => v.kind !== 'unassigned').map((v) => `${v.kind} — ${v.detail}`),
     undeclaredCount: undeclared.length,
     undeclaredEdges: undeclared.map((u) => u.detail),
     staleCount: stale.length,

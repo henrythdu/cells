@@ -75,7 +75,7 @@ Point the agent at a repository and tell it to run `cells help`. The tool docume
 - **Declarations are *authored***. The files are `*.cell.toml`, and you write the membrane.
 - **Crossings are *derived***. The tool computes them from real imports, and nobody writes them by hand.
 
-**One principle:** *visibility over enforcement.* Cells shows the structure and its problems and rarely blocks. The exceptions are integrity, undeclared leakage, and broken grammars. See Rules.
+**One principle:** *visibility over enforcement.* Cells shows the structure and its problems and rarely blocks. The exceptions are integrity (including a code file in no cell), undeclared leakage, and broken grammars. See Rules.
 
 ---
 
@@ -91,16 +91,16 @@ Point the agent at a repository and tell it to run `cells help`. The tool docume
 | `cells assign <cell> <file...>` | Assign files to a cell. The command records ownership and creates a declaration stub when the cell is new. |
 | `cells new <name> [--purpose "..."] [--provides a,b] [--requires a,b] [--layer N]` | Create a cell declaration (`.cell.toml`). Declare the contract first, and then use `assign` to put files in the cell. |
 | `cells prune-stale [--apply]` | Remove `requires` entries that a cell declares but never imports (stale entries). The command is a dry run by default, and `--apply` rewrites the declaration files. |
-| `cells unassign <file...>` | Remove files from their cell, so the files become orphans. |
+| `cells unassign <file...>` | Remove files from their cell. They are then unassigned, and `health` fails until each is assigned again or added to `.cells/ignore`. |
 | `cells rename <old> <new>` | Rename a cell in the store: the file, the ownership keys, and the `requires` references. |
-| `cells remove <cell> [--force]` | Delete the declaration of a cell. The owned files become orphans, unless `--force` also removes them. |
-| `cells owns <file>` | Show which cell owns a file (reverse lookup, including orphans). |
-| `cells list [--verbose]` | Show the partition: the files, size, fan-in and fan-out, and `requires` of each cell, plus the orphans. `--verbose` adds a health line for each cell: size percentage, stale `provides`, and unresolved imports. |
+| `cells remove <cell> [--force]` | Delete the declaration of a cell. The command refuses while the cell owns files. `--force` removes it anyway and leaves the files unassigned (`health` then fails until each is assigned or ignored). |
+| `cells owns <file>` | Show which cell owns a file (reverse lookup; an unassigned file reports no cell). |
+| `cells list [--verbose]` | Show the partition: the files, size, fan-in and fan-out, and `requires` of each cell, plus the unassigned files. `--verbose` adds a health line for each cell: size percentage, stale `provides`, and unresolved imports. |
 | `cells show <name> [--verbose]` | Show one cell: its membrane, its in and out crossings (aggregated above 8 edges, with `--verbose` for the raw list), fan-in, fan-out, instability, size, files that no other cell imports, change-coupled partners, stale `provides`, and unresolved imports. |
 | `cells surface <name>` | Print the export-like declaration lines of the cell (file:line). This is the starting point for the `signatures` field of the membrane. |
 | `cells impact <name>` | Show the blast radius: the cells that depend on this cell, directly or transitively (change safety). |
 | `cells payload <name>` | Print the full payload of a cell: the membrane, the code, the neighbors, and the cells that depend on you. This is the context for work on the cell. |
-| `cells health [--verbose] [--summary]` | **The gate.** Run all checks at once: integrity (duplicates, dangling references, undeclared cells), crossings (**undeclared** leakage fails the gate and **stale** is information), a broken packaged grammar WASM, structure (cycles and direction), and size. The command exits with code 1 only for integrity, undeclared leakage, or a grammar failure (the strict gate). Size and structure are warnings (⚠) with exit 0. `--verbose` names the failing undeclared edges inline and saves a run of `crossings`. `--summary` groups the unresolved entries by file, which is the triage unit for a repository with many unresolved imports. The output ends with a machine-parseable `health: X.Xs` timing line. |
+| `cells health [--verbose] [--summary]` | **The gate.** Run all checks at once: integrity (duplicates, dangling references, undeclared cells, code files in no cell), crossings (**undeclared** leakage fails the gate and **stale** is information), a broken packaged grammar WASM, structure (cycles and direction), and size. The command exits with code 1 only for integrity, undeclared leakage, or a grammar failure (the strict gate). Size and structure are warnings (⚠) with exit 0. `--verbose` names the failing undeclared edges inline and saves a run of `crossings`. `--summary` groups the unassigned files by directory and the unresolved entries by file, which is the triage unit for a repository with many unresolved imports. The output ends with a machine-parseable `health: X.Xs` timing line. |
 | `cells crossings [--diff] [--verbose] [--json] [--warnings]` | Show the derived cross-cell imports and the **leakage** check. `--diff` shows the crossings that your uncommitted edits added or removed. `--warnings` shows leakage and unresolved imports only, with no pair listing (the actionable tail on a large repository). `--verbose` names the off-membrane symbols inline. `--json` is the machine surface. |
 | `cells imports [--json]` | Show the raw file-to-file import graph (resolved edges and unresolved specifiers). This is the machine surface for other tools. |
 | `cells size` | Show the context fit: the payload of each cell against the ceiling (a warning). A cell over the ceiling lists **peel candidates**, which are the largest files that few other files import. A cell can declare its own ceiling with `ceiling = N` in its `.cell.toml`: the same check with its own number. |
@@ -175,7 +175,7 @@ code-exts = [".ts"]                                        # extensions counted 
 ### `ignore` — intentionally cell-free files
 
 gitignore-style globs. A pattern that names a directory ignores its whole tree (`gen`, `src/gen`, `docs/*`). A leading or middle `/` anchors it to the root (`/build`, `src/gen`), and a bare name matches at any depth. Three exceptions to gitignore, kept for compatibility: a directory pattern ending in `/` (`migrations/versions/`) matches at any depth unless it starts with `/`; `!` can include a file again below an ignored directory; and a plain glob does not match a leading dot (`*.tmp` misses `.notes.tmp`; `**` patterns do).
-Matched files aren't counted as code and never surface as orphans (examples, scratch, scripts):
+Matched files aren't counted as code, so they never need a cell (examples, scratch, scripts):
 
 ```text
 examples/**
@@ -236,7 +236,7 @@ Resolution does not read the whole file system, and the repository does not need
 | **Size** | warning (exit 0) | The payload of a cell is over its ceiling: `max-payload-tokens` (default 16000, set with `cells config set` or in `config.toml`), or the own `ceiling = N` of the cell. Consider a division. |
 | **Structure** | warning (exit 0) | A cycle (ADP), an edge to a higher layer (Direction), or a stable cell that depends on a less stable cell (SDP). |
 | **Membrane** | warning (exit 0) | A cell imports **named symbols** that the `provides` list of the target does not contain. An empty `provides` list on a consumed cell means the membrane is incomplete. `cells crossings --verbose` names the symbols; converge the list. |
-| **Orphans** | visibility (not a violation) | Files that no cell owns. `list` shows them, and `.cells/ignore` declares the intentional ones. |
+| **Unassigned** | **GATE** (exit 1) | A code file that no cell owns and `.cells/ignore` does not match. Every code file must be in a cell or ignored. `health` prints a runnable `cells assign <cell> <files>` line (the cell that owns the neighbouring files) or an ignore line for a folder no cell owns; `--verbose` lists them all. |
 
 Payload tokens are estimated at chars/3. This is a rough but consistent proxy across models, and it is not exact for any model. The ceiling is a budget and not a limit: nothing breaks when a cell exceeds it. A cell at 1.5 times the ceiling is often the right call for a coherent unit. The gate does not care, and your judgment is what matters. The low default is also a module-size discipline: it is small enough that any current model can hold the payload. A per-cell `ceiling = N` allows a legitimately large cell without raising the bar for every cell.
 

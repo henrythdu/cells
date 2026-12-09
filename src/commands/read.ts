@@ -350,7 +350,7 @@ export function cmdOwns(ctx: CellsContext, file: string): void {
   const { ownership, declarations } = ctx;
   const cell = owningCell(ownership, file);
   if (!cell) {
-    console.log(`${file} is not owned by any cell (orphan).`);
+    console.log(`${file} is not owned by any cell (unassigned — health fails until it is assigned or added to .cells/ignore).`);
     return;
   }
   const purpose = declarations[cell]?.purpose ?? '(no declaration)';

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CellMetrics, Crossing } from '../src/crossings.js';
 import type { Cell } from '../src/declaration.js';
 import type { CellSize } from '../src/payload.js';
-import { type CellShowContext, formatCellList, formatCellShow, formatHealthReport, formatSizeReport } from '../src/view.js';
+import { type CellShowContext, formatCellList, formatCellShow, formatHealthReport, formatSizeReport, formatUnassignedHints } from '../src/view.js';
 
 const decls: Record<string, Cell> = {
   declaration: {
@@ -40,7 +40,7 @@ describe('formatCellList', () => {
 
   it('reports the orphan count and lists unowned files', () => {
     const out = formatCellList(decls, sizes, listMetrics, ['src/orphan.ts', 'examples/demo.ts']);
-    expect(out).toContain('2 orphan');
+    expect(out).toContain('2 unassigned');
     expect(out).toContain('src/orphan.ts');
     expect(out).toContain('examples/demo.ts');
   });
@@ -55,7 +55,7 @@ describe('formatCellList', () => {
   it('caps the unowned dump at 20 files with a count hint (orphan flood)', () => {
     const many = Array.from({ length: 30 }, (_, i) => `src/loose_${i}.ts`);
     const out = formatCellList(decls, sizes, listMetrics, many);
-    expect(out).toContain('30 orphan');
+    expect(out).toContain('30 unassigned');
     expect(out).toContain('src/loose_0.ts');
     expect(out).not.toContain('src/loose_29.ts'); // The cut at 20 is lexicographic.
     expect(out).toContain('and 10 more');
@@ -92,7 +92,7 @@ describe('formatCellList', () => {
   });
 
   it('reports zero orphans cleanly', () => {
-    expect(formatCellList(decls, sizes, listMetrics, [])).toContain('0 orphan');
+    expect(formatCellList(decls, sizes, listMetrics, [])).toContain('0 unassigned');
   });
 });
 
@@ -331,7 +331,8 @@ describe('formatHealthReport', () => {
   const clear = {
     cellCount: 3,
     fileCount: 10,
-    orphanCount: 0,
+    unassignedCount: 0,
+    unassignedLines: [],
     crossingCount: 5,
     violationCount: 0,
     violationDetails: [],
@@ -402,5 +403,28 @@ describe('formatHealthReport', () => {
     const report = formatHealthReport({ ...clear, staleCount: 1, staleEdges: ['a → b'] }, false, true);
     expect(report).toContain('(info) 1 stale require(s)');
     expect(report).toContain('a → b');
+  });
+});
+
+describe('formatUnassignedHints', () => {
+  it('one runnable line per hint, paths with spaces quoted, ignore lines anchored', () => {
+    const lines = formatUnassignedHints([
+      { kind: 'assign', cell: 'core', files: ['src/core/a.ts', 'src/core/my file.ts'] },
+      { kind: 'ignore', dir: 'test/fixtures', files: ['test/fixtures/x.ts', 'test/fixtures/y.ts'] },
+      { kind: 'new', dir: 'src/billing', name: null, files: ['src/billing/a.ts'] },
+      { kind: 'none', files: ['setup.ts'] },
+    ]);
+    expect(lines).toEqual([
+      "cells assign core src/core/a.ts 'src/core/my file.ts'",
+      '2 file(s) under test/fixtures/ have no owner nearby — assign them, or add `/test/fixtures/` to .cells/ignore',
+      '1 file(s) under src/billing/ are in no cell — create one: `cells assign <name> src/billing/a.ts`',
+      'setup.ts — no clear owner: `cells assign <cell> setup.ts`, or add it to .cells/ignore',
+    ]);
+  });
+
+  it('caps the lines and points at health --verbose', () => {
+    const lines = formatUnassignedHints([{ kind: 'none', files: ['a.ts', 'b.ts', 'c.ts'] }], 2);
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toBe('…and 1 more line(s) — `cells health --verbose` lists all');
   });
 });

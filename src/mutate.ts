@@ -18,7 +18,8 @@ import { DEFAULT_IMPORTERS, importableExts } from './importers.js';
 import { CELLS_DIR, detectProject, listCodeFiles, loadConfig, loadDeclarations, loadOwnership, readFiles, requireCells, SKIP_DIRS, skippedManifestDirs, writeOwnership } from './io.js';
 import { computePayloadSize, neighborsOf } from './payload.js';
 import { warnIfNoCodeFiles } from './pipeline.js';
-import { isUnsafePath } from './validate.js';
+import { isUnsafePath, unassignedHints } from './validate.js';
+import { formatUnassignedHints } from './view.js';
 
 /**
  * `cells config` shows the effective configuration. `cells config set max-payload-tokens
@@ -195,7 +196,7 @@ export function cmdRename(oldName: string, newName: string): void {
 export function cmdRemove(name: string, force: boolean): void {
   const { ownedCount, dependents } = removeCell(name, force);
   console.log(`Removed cell "${name}".`);
-  if (ownedCount > 0) console.log(`  ${ownedCount} file(s) orphaned → unowned.`);
+  if (ownedCount > 0) console.log(`  ${ownedCount} file(s) now unassigned — health fails until each is assigned or added to .cells/ignore.`);
   if (dependents.length > 0) console.log(`  Stripped requires from: ${dependents.join(', ')}.`);
 }
 
@@ -327,7 +328,7 @@ export function cmdAssign(cell: string, files: string[], dryRun = false): void {
   console.log(stub ? `Assigned ${normalized.length} file(s) to "${cell}" — created stub declaration.\nEdit ${declPath} (purpose/provides/requires), then run \`cells health\`.` : `Assigned ${normalized.length} file(s) to "${cell}".`);
 }
 
-/** `cells unassign <file...>` removes files from their cell and makes them orphans. */
+/** `cells unassign <file...>` removes files from their cell. They are then unassigned, which fails health until they are assigned again or ignored. */
 export function cmdUnassign(files: string[], dryRun = false): void {
   const ownership = loadOwnership();
   const ownedBefore = new Set(Object.values(ownership).flat());
@@ -345,7 +346,7 @@ export function cmdUnassign(files: string[], dryRun = false): void {
     console.log('No changes — none of those files were owned.');
     return;
   }
-  console.log(`Unassigned ${removed.length} file(s) — now orphan.`);
+  console.log(`Unassigned ${removed.length} file(s) — health fails until each is assigned to a cell or added to .cells/ignore.`);
 }
 
 /**
@@ -483,10 +484,20 @@ export function cmdPlan(apply = false, dryRun = false): void {
     const proposed = new Map(keys.map((k) => [names.get(k)!, groups.get(k)!]));
     const { stubs, ownership, skipped: skippedExisting, adopted, kept } = planApply(loadOwnership(), proposed, existing);
     const unownedAfter = codeFiles.length - adopted - kept;
-    const outcome = `created ${stubs.length} cell declaration(s), skipped ${skippedExisting} existing, adopted ${adopted} file(s), kept ${kept} already-owned${unownedAfter > 0 ? `, ${unownedAfter} left unowned` : ''}.`;
+    const outcome = `created ${stubs.length} cell declaration(s), skipped ${skippedExisting} existing, adopted ${adopted} file(s), kept ${kept} already-owned${unownedAfter > 0 ? `, ${unownedAfter} left unassigned (health fails until each is assigned or ignored)` : ''}.`;
+    // The files no unit claims stay unassigned by design. Print the runnable advice now, so
+    // onboarding is init → plan --apply → run these → green.
+    const ownedAfter = new Set(Object.values(ownership).flat());
+    const left = codeFiles.filter((f) => !ownedAfter.has(f));
+    const hints =
+      left.length > 0
+        ? `\nUnassigned files — run these, or add the paths to .cells/ignore:\n${formatUnassignedHints(unassignedHints(left, ownership), 20)
+            .map((l) => `  ${l}`)
+            .join('\n')}`
+        : '';
     const summary = dryRun
-      ? `Would apply: ${outcome}${skippedNote}\nDry run — nothing changed. Re-run without --dry-run to apply.`
-      : `Applied plan: ${outcome}${skippedNote}\nRun \`cells health\` — crossings will be red until requires are filled.`;
+      ? `Would apply: ${outcome}${skippedNote}${hints}\nDry run — nothing changed. Re-run without --dry-run to apply.`
+      : `Applied plan: ${outcome}${skippedNote}${hints}\nRun \`cells health\` — crossings will be red until requires are filled.`;
     if (dryRun) {
       console.log(summary);
       return;
@@ -500,7 +511,7 @@ export function cmdPlan(apply = false, dryRun = false): void {
   console.log('# Proposed cell declarations (.cells/*.cell.toml files)');
   console.log('# SUGGESTION ONLY — nothing is enforced; cells may be deleted, renamed, or');
   console.log('# repartitioned freely. Loose files (no crate/package/__init__ unit) are left');
-  console.log('# unowned — unowned files are not violations, they show as orphans.');
+  console.log('# unassigned — health fails until each one is assigned or added to .cells/ignore.');
   console.log('# Review and curate, then create them.');
   console.log('');
   for (const key of keys) {
@@ -525,5 +536,5 @@ export function cmdPlan(apply = false, dryRun = false): void {
     );
     console.log('');
   }
-  if (unowned > 0) console.log(`# ${unowned} of ${codeFiles.length} file(s) stay unowned (orphans — no crate/package/__init__ unit; assign or .cells/ignore).`);
+  if (unowned > 0) console.log(`# ${unowned} of ${codeFiles.length} file(s) stay unassigned (no crate/package/__init__ unit) — health fails until each is assigned or added to .cells/ignore.`);
 }
