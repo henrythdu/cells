@@ -419,21 +419,32 @@ export function cmdNew(args: string[]): void {
  * chooses and the tool applies.
  */
 export async function cmdPruneStale(apply: boolean): Promise<void> {
-  const byCell = await findStaleRequires();
-  const staleCount = [...byCell.values()].reduce((n, reqs) => n + reqs.length, 0);
-  if (staleCount === 0) {
+  const { prune, held } = await findStaleRequires();
+  const staleCount = [...prune.values()].reduce((n, reqs) => n + reqs.length, 0);
+  if (staleCount === 0 && held.length === 0) {
     console.log('No stale requires — every declared requirement is imported.');
     return;
   }
-  const lines = [`${staleCount} stale require(s) — declared but no import found:`];
-  for (const [cell, reqs] of byCell) lines.push(`  ${cell} → ${reqs.join(', ')}`);
+  const lines: string[] = [];
+  if (staleCount > 0) {
+    lines.push(`${staleCount} stale require(s) — declared but no import found:`);
+    for (const [cell, reqs] of prune) lines.push(`  ${cell} → ${reqs.join(', ')}`);
+  }
+  if (held.length > 0) {
+    lines.push(`${held.length} stale require(s) kept — the import graph may be blind here; remove by hand if truly stale:`);
+    for (const h of held) lines.push(`  ${h.fromCell} → ${h.toCell} — kept: ${h.reason}`);
+  }
+  if (staleCount === 0) {
+    console.log(lines.join('\n'));
+    return;
+  }
   if (!apply) {
     lines.push('Dry run — nothing changed. Re-run with --apply to remove them.');
     console.log(lines.join('\n'));
     return;
   }
-  applyStalePrune(byCell);
-  lines.push(`Removed from ${byCell.size} cell declaration(s). Run \`cells health\` to confirm.`);
+  applyStalePrune(prune);
+  lines.push(`Removed from ${prune.size} cell declaration(s). Run \`cells health\` to confirm.`);
   console.log(lines.join('\n'));
 }
 

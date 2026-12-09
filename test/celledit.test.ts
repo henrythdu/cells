@@ -134,12 +134,41 @@ describe('findStaleRequires — the analysis half', () => {
 
   it('classifies declared-but-unimported requires as stale (b→a has a real import, so it is NOT stale)', async () => {
     setupRepo();
-    const byCell = await findStaleRequires();
+    const { prune: byCell } = await findStaleRequires();
     expect(byCell.size).toBe(0);
     // declare a stale one: c requires a but nothing in c imports a
     writeFileSync(join(repo, '.cells', 'c.cell.toml'), 'name = "c"\npurpose = "p"\nprovides = ["z"]\nrequires = ["a"]\n');
     writeFileSync(join(repo, '.cells', 'ownership.toml'), '[a]\nfiles = ["src/a.ts"]\n[b]\nfiles = ["src/b.ts"]\n[c]\nfiles = []\n');
-    const next = await findStaleRequires();
+    const { prune: next } = await findStaleRequires();
     expect(next.get('c')).toEqual(['a']);
+  });
+
+  const staleRepo = (cContent: string): void => {
+    setupRepo();
+    writeFileSync(join(repo, 'src', 'c.ts'), cContent);
+    writeFileSync(join(repo, 'src', 'c2.ts'), 'export const c2 = 1;\n');
+    writeFileSync(join(repo, '.cells', 'c.cell.toml'), 'name = "c"\npurpose = "p"\nprovides = ["z"]\nrequires = ["a"]\n');
+    writeFileSync(join(repo, '.cells', 'ownership.toml'), '[a]\nfiles = ["src/a.ts"]\n[b]\nfiles = ["src/b.ts"]\n[c]\nfiles = ["src/c.ts", "src/c2.ts"]\n');
+  };
+
+  it('prunes a stale entry when the cell has resolved imports (here, in-cell) and none unresolved', async () => {
+    staleRepo("import { c2 } from './c2';\nexport const z = c2;\n");
+    const { prune, held } = await findStaleRequires();
+    expect(prune.get('c')).toEqual(['a']);
+    expect(held).toEqual([]);
+  });
+
+  it('holds a stale entry when the cell has no resolved imports at all (blind or not cannot be told)', async () => {
+    staleRepo('export const z = 1;\n');
+    const { prune, held } = await findStaleRequires();
+    expect(prune.size).toBe(0);
+    expect(held).toEqual([{ fromCell: 'c', toCell: 'a', reason: 'no resolved imports from c, so stale and blind cannot be told apart' }]);
+  });
+
+  it('holds a stale entry when the cell has an unresolved import (it may be the missing edge)', async () => {
+    staleRepo("import { c2 } from './c2';\nimport { gone } from './missing';\nexport const z = c2 + gone;\n");
+    const { prune, held } = await findStaleRequires();
+    expect(prune.size).toBe(0);
+    expect(held[0].reason).toBe('c has 1 unresolved import(s); one may be this edge');
   });
 });

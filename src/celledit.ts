@@ -164,22 +164,58 @@ export function removeCell(name: string, force: boolean): { ownedCount: number; 
   return { ownedCount: ownedFiles.length, dependents };
 }
 
+/** A stale `requires` entry that prune-stale keeps, with the measurement that made it unsafe to remove. */
+export interface HeldStale {
+  fromCell: string;
+  toCell: string;
+  reason: string;
+}
+
 /**
- * The stale-requires analysis. Both the dry run and `--apply` print this listing. The
- * listing contains the `requires` entries that have no matching import, grouped by cell.
+ * The stale-requires analysis. Both the dry run and `--apply` print this listing: the
+ * `requires` entries that have no matching import, grouped by cell, split into the ones safe
+ * to prune and the ones held.
+ *
+ * An entry is held when the import graph cannot tell "stale" from "blind" for its cell: the
+ * cell's files have no resolved import at all, or they have unresolved imports, one of which
+ * may be the missing edge. This catches a fully blind cell only. A cell whose other imports
+ * resolve while one cross-package import is silently classified external is still pruned:
+ * only import accounting (every import statement in exactly one bucket) can see that.
  */
-export async function findStaleRequires(): Promise<Map<string, string[]>> {
+export async function findStaleRequires(): Promise<{ prune: Map<string, string[]>; held: HeldStale[] }> {
   const ownership = loadOwnership();
-  const { crossings } = await loadCrossings(ownership, false);
+  const { crossings, edges, unresolved } = await loadCrossings(ownership, false);
   const declarations = loadDeclarations();
-  const byCell = new Map<string, string[]>();
+  const owner = new Map<string, string>();
+  for (const [cell, files] of Object.entries(ownership)) for (const f of files) owner.set(f, cell);
+  const count = (list: { fromFile: string }[]): Map<string, number> => {
+    const m = new Map<string, number>();
+    for (const e of list) {
+      const c = owner.get(e.fromFile);
+      if (c) m.set(c, (m.get(c) ?? 0) + 1);
+    }
+    return m;
+  };
+  const resolvedBy = count(edges);
+  const unresolvedBy = count(unresolved);
+  const prune = new Map<string, string[]>();
+  const held: HeldStale[] = [];
   for (const l of checkLeakage(crossings, declarations)) {
     if (l.kind !== 'stale') continue;
-    const list = byCell.get(l.fromCell) ?? [];
+    const files = ownership[l.fromCell]?.length ?? 0;
+    const nUnresolved = unresolvedBy.get(l.fromCell) ?? 0;
+    let reason: string | null = null;
+    if (nUnresolved > 0) reason = `${l.fromCell} has ${nUnresolved} unresolved import(s); one may be this edge`;
+    else if (files > 0 && !resolvedBy.has(l.fromCell)) reason = `no resolved imports from ${l.fromCell}, so stale and blind cannot be told apart`;
+    if (reason) {
+      held.push({ fromCell: l.fromCell, toCell: l.toCell, reason });
+      continue;
+    }
+    const list = prune.get(l.fromCell) ?? [];
     list.push(l.toCell);
-    byCell.set(l.fromCell, list);
+    prune.set(l.fromCell, list);
   }
-  return byCell;
+  return { prune, held };
 }
 
 /**

@@ -100,7 +100,11 @@ describe('cells prune-stale', () => {
 
   function setupStaleRepo(): string {
     const dir = setupRepo();
-    // The cell a requires b, but nothing imports b. The requirement is stale.
+    // The cell a requires b, but nothing imports b. The requirement is stale. a.ts has a
+    // resolved in-cell import, so the graph is not blind for a and the entry is prunable.
+    writeFileSync(join(dir, 'src', 'a.ts'), `import { y } from './a2';\nexport const x = y;\n`);
+    writeFileSync(join(dir, 'src', 'a2.ts'), `export const y = 1;\n`);
+    writeFileSync(join(dir, '.cells', 'ownership.toml'), `[a]\nfiles = ["src/a.ts", "src/a2.ts"]\n`);
     writeFileSync(join(dir, '.cells', 'a.cell.toml'), `name = "a"\npurpose = "p"\nprovides = ["x"]\nrequires = ["b"]\n`);
     writeFileSync(join(dir, '.cells', 'b.cell.toml'), `name = "b"\npurpose = "p"\nprovides = []\nrequires = []\n`);
     return dir;
@@ -123,6 +127,14 @@ describe('cells prune-stale', () => {
     const res = spawnSync(`node`, [cellsBin, 'health'], { cwd: repo, encoding: 'utf8' });
     expect(res.status).toBe(0);
     expect(res.stderr).not.toContain('stale');
+  });
+
+  it('a cell with no resolved imports keeps its stale entry, even with --apply', () => {
+    repo = setupStaleRepo();
+    writeFileSync(join(repo, 'src', 'a.ts'), `export const x = 1;\n`);
+    const out = execSync(`node ${cellsBin} prune-stale --apply`, { cwd: repo, encoding: 'utf8' });
+    expect(out).toContain('a → b — kept: no resolved imports from a');
+    expect(readFileSync(join(repo, '.cells', 'a.cell.toml'), 'utf8')).toContain('requires = ["b"]');
   });
 });
 
