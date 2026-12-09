@@ -174,7 +174,7 @@ code-exts = [".ts"]                                        # extensions counted 
 
 ### `ignore` — intentionally cell-free files
 
-gitignore-style globs (a trailing `/` marks a directory → its whole tree, like gitignore's `dir/`).
+gitignore-style globs. A pattern that names a directory ignores its whole tree (`gen`, `src/gen`, `docs/*`). A leading or middle `/` anchors it to the root (`/build`, `src/gen`), and a bare name matches at any depth. Three exceptions to gitignore, kept for compatibility: a directory pattern ending in `/` (`migrations/versions/`) matches at any depth unless it starts with `/`; `!` can include a file again below an ignored directory; and a plain glob does not match a leading dot (`*.tmp` misses `.notes.tmp`; `**` patterns do).
 Matched files aren't counted as code and never surface as orphans (examples, scratch, scripts):
 
 ```text
