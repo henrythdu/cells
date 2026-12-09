@@ -1,5 +1,5 @@
 name = "validate"
-purpose = "Check partition integrity: single-valued, dangling, orphan, undeclared-cell, unknown-require, and membrane drift (stale provides — declared but no owned file references them; unread provides — stale with no reader in any other cell)."
+purpose = "Check partition integrity: single-valued, dangling, unassigned (with grouped assign/ignore hints), undeclared-cell, unknown-require, and membrane drift (stale provides — declared but no owned file references them; unread provides — stale with no reader in any other cell)."
 provides = [
   "validatePartition",
   "staleProvidesOf",
@@ -9,7 +9,9 @@ provides = [
   "Violation",
   "StaleProvide",
   "UnreadProvide",
+  "unassignedHints",
+  "UnassignedHint",
 ]
-requires = ["ownership", "declaration", "imports"]
+requires = ["ownership", "declaration", "imports", "assign"]
 
 layer = 2

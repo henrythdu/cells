@@ -119,8 +119,9 @@ export function renameCell(oldName: string, newName: string): { ownedCount: numb
  * Without `--force`, the function refuses when the cell owns files or when another cell
  * requires it, because the state must be resolved first.
  *
- * With `--force`, the owned files become orphans (unowned), and the function removes the
- * `requires` references in the dependent cells. The function returns the outcome.
+ * With `--force`, the owned files become unassigned (health fails until each is assigned or
+ * ignored), and the function removes the `requires` references in the dependent cells. The
+ * function returns the outcome.
  */
 export function removeCell(name: string, force: boolean): { ownedCount: number; dependents: string[] } {
   // Trust boundary: the name becomes a file name below `.cells/`. A name that contains
@@ -143,7 +144,7 @@ export function removeCell(name: string, force: boolean): { ownedCount: number; 
     .map((d) => d.name);
 
   if (!force && (ownedFiles.length > 0 || dependents.length > 0)) {
-    if (ownedFiles.length > 0) throw new Error(`"${name}" owns ${ownedFiles.length} file(s) — reassign them (cells assign), or use --force to orphan them (→ unowned)`);
+    if (ownedFiles.length > 0) throw new Error(`"${name}" owns ${ownedFiles.length} file(s) — reassign them (cells assign), or use --force to leave them unassigned (health then fails until each is assigned or ignored)`);
     throw new Error(`"${name}" is required by ${dependents.join(', ')} — update their requires/data-requires, or use --force to strip the references`);
   }
 

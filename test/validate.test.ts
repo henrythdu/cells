@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Cell } from '../src/declaration.js';
 import type { Ownership } from '../src/ownership.js';
-import { isUnsafePath, providesDrift, staleProvidesOf, validatePartition } from '../src/validate.js';
+import { isUnsafePath, providesDrift, staleProvidesOf, unassignedHints, validatePartition } from '../src/validate.js';
 
 /** Build the declarations map from a map of name to requires. */
 function decls(cells: Record<string, string[]>): Record<string, Cell> {
@@ -36,11 +36,23 @@ describe('validatePartition', () => {
     expect(v.some((x) => x.kind === 'duplicate' && x.detail.includes('src/shared.ts'))).toBe(true);
   });
 
-  it('does NOT flag unowned files (orphans are visibility, not violations)', () => {
+  it('flags an unowned census file as unassigned (every code file is in a cell or ignored)', () => {
     const ownership: Ownership = { parser: ['src/parser.ts'] };
     const declarations = decls({ parser: [] });
     const codeFiles = ['src/parser.ts', 'src/orphan.ts'];
-    expect(validatePartition(ownership, declarations, codeFiles, () => true)).toEqual([]);
+    expect(validatePartition(ownership, declarations, codeFiles, () => true)).toEqual([{ kind: 'unassigned', detail: 'src/orphan.ts' }]);
+  });
+
+  it('a symlink alias of an owned file is not unassigned', () => {
+    const ownership: Ownership = { parser: ['src/parser.ts'] };
+    const v = validatePartition(
+      ownership,
+      decls({ parser: [] }),
+      ['src/parser.ts', 'alias/parser.ts'],
+      () => true,
+      (f) => (f === 'alias/parser.ts' ? 'src/parser.ts' : f),
+    );
+    expect(v).toEqual([]);
   });
 
   it('flags owned paths that are absolute or escape the repo root (unsafe-path)', () => {
@@ -214,5 +226,43 @@ describe('providesDrift (unread subsumes stale — one name, one verdict)', () =
     const d = providesDrift({ home: cell('home', ['tool_registry']), other: cell('other', []) }, ownership, [], { 'home/a.ts': 'pass\n', 'other/b.ts': 'const TOOL_MAP = { tool_registry: 1 };\n' });
     expect(staleNames(d)).toContain('tool_registry');
     expect(unreadNames(d)).not.toContain('tool_registry');
+  });
+});
+
+describe('unassignedHints', () => {
+  it('suggests the unique majority owner of the same directory', () => {
+    const own: Ownership = { core: ['src/core/a.ts', 'src/core/b.ts'], util: ['src/core/c.ts'] };
+    expect(unassignedHints(['src/core/new.ts', 'src/core/new2.ts'], own)).toEqual([{ kind: 'assign', cell: 'core', files: ['src/core/new.ts', 'src/core/new2.ts'] }]);
+  });
+
+  it('walks up to the nearest directory that owns files (a new subfolder)', () => {
+    const own: Ownership = { core: ['src/core/a.ts'] };
+    expect(unassignedHints(['src/core/sub/x.ts'], own)).toEqual([{ kind: 'assign', cell: 'core', files: ['src/core/sub/x.ts'] }]);
+  });
+
+  it('a tie gives no suggestion, and never an ignore hint: the folder holds owned code', () => {
+    const own: Ownership = { a: ['src/m/a.ts'], b: ['src/m/b.ts'] };
+    expect(unassignedHints(['src/m/x.ts'], own)).toEqual([{ kind: 'none', files: ['src/m/x.ts'] }]);
+  });
+
+  it('an unowned subtree collapses to one ignore hint at its highest unowned directory', () => {
+    const own: Ownership = { core: ['src/core/a.ts'] };
+    expect(unassignedHints(['test/fixtures/a/x.ts', 'test/fixtures/b/y.ts', 'test/z.ts'], own)).toEqual([{ kind: 'ignore', dir: 'test', files: ['test/fixtures/a/x.ts', 'test/fixtures/b/y.ts', 'test/z.ts'] }]);
+  });
+
+  it('a new folder inside owned code gets a create-a-cell hint, never an ignore hint', () => {
+    const own: Ownership = { a: ['src/a/x.ts', 'src/a/y.ts'], b: ['src/b/z.ts'] };
+    expect(unassignedHints(['src/features/billing/invoice.ts', 'src/features/billing/tax.ts'], own)).toEqual([
+      { kind: 'new', dir: 'src/features/billing', name: 'billing', files: ['src/features/billing/invoice.ts', 'src/features/billing/tax.ts'] },
+    ]);
+  });
+
+  it('a new folder whose name is not a valid cell name gets no suggested name', () => {
+    const own: Ownership = { a: ['src/a/x.ts'] };
+    expect(unassignedHints(['src/my.feature/x.ts'], own)).toEqual([{ kind: 'new', dir: 'src/my.feature', name: null, files: ['src/my.feature/x.ts'] }]);
+  });
+
+  it('a root file with no owner above gets no suggestion', () => {
+    expect(unassignedHints(['setup.ts'], {})).toEqual([{ kind: 'none', files: ['setup.ts'] }]);
   });
 });

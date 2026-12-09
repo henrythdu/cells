@@ -15,7 +15,8 @@ const cellsBin = join(__dirname, '..', 'dist', 'cli.js');
 const green: HealthValues = {
   cellCount: 1,
   fileCount: 1,
-  orphanCount: 0,
+  unassignedCount: 0,
+  unassignedLines: [],
   crossingCount: 0,
   violationCount: 0,
   violationDetails: [],
@@ -185,5 +186,64 @@ describe('health --summary grouping', () => {
       { fromFile: 'c/solo.cpp', import: 'stdint.h' },
     ]);
     expect(lines).toEqual(['a/opencl.cpp: 3 unresolved (e.g. "ggml-kernels.cl.h")', 'b/kai.cpp: 2 unresolved (e.g. "kai_matmul_x.h")', 'c/solo.cpp: 1 unresolved (e.g. "stdint.h")']);
+  });
+});
+
+describe('cells health — unassigned code files fail the gate', () => {
+  let repo: string;
+  afterEach(() => {
+    if (repo) rmSync(repo, { recursive: true, force: true });
+  });
+
+  function setup(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'cells-unassigned-'));
+    mkdirSync(join(dir, 'src', 'core'), { recursive: true });
+    mkdirSync(join(dir, 'src', 'fixtures', 'deep'), { recursive: true });
+    mkdirSync(join(dir, '.cells'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'core', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(dir, 'src', 'core', 'b.ts'), 'export const b = 1;\n');
+    writeFileSync(join(dir, 'src', 'fixtures', 'deep', 'f.ts'), 'export const f = 1;\n');
+    writeFileSync(join(dir, '.cells', 'config.toml'), 'code-dirs = ["src"]\n');
+    writeFileSync(join(dir, '.cells', 'core.cell.toml'), 'name = "core"\npurpose = "p"\nprovides = []\nrequires = []\n');
+    writeFileSync(join(dir, '.cells', 'ownership.toml'), '[core]\nfiles = ["src/core/a.ts"]\n');
+    return dir;
+  }
+
+  it('exits 1 and prints one runnable assign line per suggested cell, plus a create-a-cell line for a new folder', () => {
+    repo = setup();
+    const res = spawnSync('node', [cellsBin, 'health'], { cwd: repo, encoding: 'utf8' });
+    expect(res.status).toBe(1);
+    expect(res.stdout).toContain('✗ validate       (2 violations: 2 unassigned file(s))');
+    expect(res.stdout).toContain('  cells assign core src/core/b.ts');
+    // src/fixtures sits inside owned code (src/), so it reads as a new module, never "ignore it".
+    expect(res.stdout).toContain('1 file(s) under src/fixtures/deep/ are in no cell — create one: `cells assign deep src/fixtures/deep/f.ts`');
+    expect(res.stdout).not.toContain('.cells/ignore`');
+    expect(res.stdout).not.toContain('cells validate');
+  });
+
+  it('running the printed advice turns the gate green', () => {
+    repo = setup();
+    execSync(`node ${cellsBin} assign core src/core/b.ts`, { cwd: repo, encoding: 'utf8' });
+    writeFileSync(join(repo, '.cells', 'ignore'), '/src/fixtures/\n');
+    expect(spawnSync('node', [cellsBin, 'health'], { cwd: repo, encoding: 'utf8' }).status).toBe(0);
+  });
+
+  it('plan --apply prints the advice for the files no unit claims', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cells-plan-hints-'));
+    repo = dir;
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(dir, 'tool.ts'), 'export const t = 1;\n');
+    execSync(`node ${cellsBin} init`, { cwd: dir, encoding: 'utf8' });
+    const out = execSync(`node ${cellsBin} plan --apply`, { cwd: dir, encoding: 'utf8' });
+    expect(out).toContain('Unassigned files — run these, or add the paths to .cells/ignore:');
+    expect(out).toContain('tool.ts — no clear owner');
+  });
+
+  it('--summary collapses the unassigned files per directory', () => {
+    repo = setup();
+    const out = spawnSync('node', [cellsBin, 'health', '--summary'], { cwd: repo, encoding: 'utf8' }).stdout;
+    expect(out).toContain('  src/core/: 1 unassigned');
+    expect(out).toContain('  src/fixtures/deep/: 1 unassigned');
   });
 });

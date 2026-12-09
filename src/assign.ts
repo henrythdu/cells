@@ -21,7 +21,8 @@ export function assignFiles(ownership: Ownership, cell: string, files: string[])
 }
 
 /**
- * Remove `files` from every cell that owns them, so the files become orphans (unowned).
+ * Remove `files` from every cell that owns them, so the files become unassigned (a health
+ * violation until they are assigned again or ignored).
  * Pure: the function returns a new map. A cell that is left with no files leaves the map,
  * and its `.cell.toml` declaration is unchanged. Ownership and declaration are different
  * things.
@@ -172,9 +173,9 @@ export function planGroups(codeFiles: string[], baseDir = '.'): Map<string, stri
       key = dirname(key);
     }
     // The function does not propose a file with no unit and no valid-name directory. The file
-    // stays unowned, which is neutral. A catch-all `root` cell would collect junk into one
-    // cell of several million tokens. `list` shows the unowned files as orphans, and
-    // `plan --apply` does not touch them.
+    // stays unassigned, and `plan --apply` prints a hint for it: health fails until it is
+    // assigned or ignored. A catch-all `root` cell would collect junk into one cell of
+    // several million tokens.
     if (key === '.') continue;
     const list = groups.get(key);
     if (list) list.push(f);
